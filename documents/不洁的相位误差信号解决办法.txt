@@ -1,0 +1,142 @@
+### 核心问题诊断：不洁的相位误差信号 (The "Dirty" Phase Error Signal)
+
+让我们再次审视 `Pll::process_sample`，并关注一个被我们之前忽略的、但在专业DSP设计中至关重要的细节。
+
+```rust
+// 1. VCO
+let vco_i = self.vco_phase.cos();
+let vco_q = -self.vco_phase.sin();
+
+// 2. Mixer
+let mixed_i = (sample as f64) * vco_i;
+let mixed_q = (sample as f64) * vco_q;
+
+// 3. Phase Detector
+self.phase_error = mixed_q.atan2(mixed_i);
+```
+这里的 `mixed_i` 和 `mixed_q` 是输入信号和VCO信号的直接乘积。根据三角函数（积化和差），这个乘积包含了两个频率分量：
+*   **差频分量：** `cos(f_signal - f_vco)`，这是我们想要的，它包含了相位误差信息。
+*   **和频分量：** `cos(f_signal + f_vco)`，这是一个**高频分量**（大约在 3400Hz - 4200Hz），它对于相位检测来说是纯粹的**噪声**。
+
+你将这个未经处理的、包含了高频噪声的 `mixed_i` 和 `mixed_q` 直接送入了 `atan2` 鉴相器。`atan2` 虽然鲁棒，但它的输入信号本身就是“不干净”的。这个高频的和频分量导致计算出的 `phase_error` 始终带有一个高频的抖动。
+
+这个抖动传递给环路滤波器，最终体现在 `vco_freq` 的输出上，形成了你看到的**细密的、抖动状的彩色噪点**。
+
+**为什么调整 `leaky_factor` 和 `alpha` 效果不佳？**
+
+*   `leaky_factor = 0.975`：你找到的这个值之所以“有效”，是因为它是一个**极其激进的低通滤波器**。它通过极快地“泄漏”来强行压制这个高频抖动，但代价是把有用的低频积分信息也一起泄漏掉了，导致无法精确跟踪。
+*   `alpha` 失效：当 `leaky_factor` 已经这么激进时，`alpha` 对带宽的微调已经淹没在了积分器泄漏带来的巨大影响中，所以你几乎看不到变化。
+
+**结论：** 你的PLL缺少了一个关键部件——在混频器之后、鉴相器之前的**环路低通滤波器 (Loop Low-Pass Filter)**。
+
+---
+
+### 最终解决方案：构建一个完整的、架构正确的PLL
+
+我们需要给鉴相器提供一个干净的相位误差信号。
+
+**代码修改建议 (Pll 结构体和 process_sample):**
+
+1.  **在 `Pll` 结构体中为环路低通滤波器添加状态变量：**
+    ```rust
+    // Pll struct in freq_analyzer_3.rs.txt
+    pub struct Pll {
+        // ... (原有的状态变量)
+
+        // --- 新增：环路低通滤波器的状态变量 ---
+        lpf_i: f64, // Low-pass filtered I component
+        lpf_q: f64, // Low-pass filtered Q component
+    }
+    ```
+
+2.  **在 `Pll::new` 中初始化它们：**
+    ```rust
+    // Pll::new in freq_analyzer_3.rs.txt
+    impl Pll {
+        pub fn new(...) -> Self {
+            Self {
+                // ... (原有的初始化)
+                lpf_i: 0.0,
+                lpf_q: 0.0,
+            }
+        }
+    }
+    ```
+
+3.  **重写 `Pll::process_sample`，加入环路低通滤波器：**
+
+    ```rust
+    // Pll::process_sample in freq_analyzer_3.rs.txt
+    pub fn process_sample(&mut self, sample: f32) -> f64 {
+        // 1. VCO (不变)
+        let vco_i = self.vco_phase.cos();
+        let vco_q = -self.vco_phase.sin();
+
+        // 2. Mixer (不变)
+        let mixed_i = (sample as f64) * vco_i;
+        let mixed_q = (sample as f64) * vco_q;
+
+        // --- START OF CRITICAL MODIFICATION ---
+
+        // 3. Loop Low-Pass Filter: 滤除和频分量，只留下差频（相位误差）信息
+        // 这是一个新引入的、专门用于净化相位信号的滤波器。
+        let alpha_lpf = 0.1; // 环路低通滤波系数，需要调试
+        self.lpf_i = alpha_lpf * mixed_i + (1.0 - alpha_lpf) * self.lpf_i;
+        self.lpf_q = alpha_lpf * mixed_q + (1.0 - alpha_lpf) * self.lpf_q;
+
+        // 4. Phase Detector: 使用滤波后的、干净的I/Q分量
+        self.phase_error = self.lpf_q.atan2(self.lpf_i);
+
+        // --- END OF CRITICAL MODIFICATION ---
+
+        // 5. Adaptive Bandwidth Logic (保持不变，但现在它的输入更干净了)
+        // ... (这里的代码逻辑不变) ...
+        let error_abs = self.phase_error.abs();
+        let lock_threshold = 0.5;
+        let min_bw_factor = 0.1; 
+
+        let target_bw_scale_factor = if error_abs > lock_threshold {
+            1.0
+        } else {
+            min_bw_factor + (error_abs / lock_threshold) * (1.0 - min_bw_factor)
+        };
+
+        let alpha_bw_smooth = 0.01; // 带宽平滑因子 (之前叫alpha)
+        self.bandwidth_scale_state = alpha_bw_smooth * target_bw_scale_factor + (1.0 - alpha_bw_smooth) * self.bandwidth_scale_state;
+        
+        let current_omega_n = self.omega_n_max * self.bandwidth_scale_state;
+        let current_kp = 2.0 * self.zeta * current_omega_n;
+        let current_ki = current_omega_n * current_omega_n;
+
+        // 6. Loop Filter with Leaky Integrator (现在可以使用更合理的泄漏因子了)
+        let leaky_factor = 0.99995; // <--- 使用一个非常接近1的值
+        let proportional = current_kp * self.phase_error;
+        self.integrator = self.integrator * leaky_factor + (current_ki * self.phase_error / self.sample_rate);
+        
+        // ... (后续代码不变) ...
+        self.vco_freq = self.center_freq + proportional + self.integrator;
+        // ...
+        
+        self.vco_freq
+    }
+    ```
+
+### 终极行动计划 (The Final Architecture)
+
+现在你的PLL拥有了所有必要的部件，是一个架构完整的二阶自适应锁相环。我们必须重新设定所有参数，因为系统的行为已经发生了根本性的改变。
+
+1.  **实施架构升级：**
+    *   按照上面的代码示例，完整地修改 `Pll` 结构体和 `process_sample` 函数。**确保加入了新的环路低通滤波器，并且修正了 `leaky_factor`**。
+
+2.  **全新的参数基线：**
+    忘记之前的所有参数，我们从一个全新的、理论上更合理的起点开始。
+    *   **`Pll::new` -> `bandwidth_factor`**: `0.02` (一个中等偏快的初始带宽)
+    *   **`Pll::process_sample` -> `alpha_lpf`**: `0.1` (环路低通滤波器的alpha，通常不需要太精细)
+    *   **`Pll::process_sample` -> `alpha_bw_smooth`**: `0.01` (带宽平滑的alpha)
+    *   **`Pll::process_sample` -> `leaky_factor`**: **`0.99995`** (一个非常轻微的泄漏，只为防止饱和)
+
+3.  **最后一次调优：**
+    *   运行解码。此时的图像质量应该会有一个质的飞跃。剩下的微调会变得非常直观。
+    *   **主攻目标：** `alpha_bw_smooth` 和 `bandwidth_factor`。
+    *   如果图像有**拖影** -> 提高 `bandwidth_factor` (如 `0.025`) 或 提高 `alpha_bw_smooth` (如 `0.02`)。
+    *   如果图像有**彩色噪声**（不太可能了，但万一有） -> 降低 `bandwidth_factor` (如 `0.015`) 或 降低 `alpha_bw_smooth` (如 `0.005`)。

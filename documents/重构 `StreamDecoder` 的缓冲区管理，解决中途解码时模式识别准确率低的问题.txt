@@ -1,0 +1,83 @@
+优化流式解码缓冲区：重构 `StreamDecoder` 的缓冲区管理，解决中途解码时模式识别准确率低的问题
+
+---
+
+### **解决方案文档：基于“信号活动检测”的流式解码引擎重构**
+
+#### **1. 核心思想：从“盲目搜索”到“精确制导”的转变**
+
+本方案的核心是将`Listening`状态下的解码逻辑，从单一的、重量级的“循环模式识别”，升级为两个明确的阶段：
+
+1.  **阶段一：SSTV信号活动检测器 (哨兵)**
+    *   **目标**：用最低的计算成本，快速、持续地监听音频流，判断其中是否存在SSTV信号的基本频率特征。
+    *   **职责**：只回答“是”或“否”。在检测到信号活动之前，模式识别引擎完全处于休眠状态，极大地节省了系统资源。
+
+2.  **阶段二：多阶段模式识别引擎**
+    *   **目标**：在“哨兵”确认信号来临后，精确地从信号起始点开始收集数据，并调用现有的、强大的中途解码引擎进行模式识别。
+    *   **职责**：只在高质量、高概率的音频片段上执行重量级分析，回答“是什么模式”的问题。
+
+这种架构将一个模糊的、持续的搜索问题，分解成了一个“**触发 -> 缓冲 -> 识别**”的清晰事件驱动流程。
+
+#### **2. 详细设计方案**
+
+**A. 对 `src/stream_decoder.rs` 的修改**
+
+这是本次重构的核心。我们将引入新的状态和字段来实现上述流程，同时严格保证对现有功能的兼容性。
+
+**1. 新增 `StreamState` 枚举成员：**
+为了清晰地表达新的逻辑阶段，我们需要对状态机进行扩展：
+*   `ListeningForActivity`：初始状态。对应“哨兵”模块，持续监听最新的1秒音频数据，寻找SSTV频率特征。
+*   `BufferingForRecognition`：当“哨兵”触发后进入此状态。负责从信号起始点开始，精确地累积3秒或5秒的数据，为模式识别做准备。
+
+**2. 在 `StreamDecoder` 结构体中新增字段：**
+*   `signal_activity_detected_at: Option<usize>`：用于记录“哨兵”首次检测到信号活动时，该活动在 `audio_buffer` 中的样本索引位置。这是后续所有操作的“绝对时间原点”。
+
+**3. 状态机逻辑重构 (`process_state_machine` -> `process_listening_state`)**
+
+*   **在 `ListeningForActivity` 状态下：**
+    1.  **创建1秒检测窗口**：在每个处理周期，从 `audio_buffer` 的最末端取最新的1秒数据作为“哨兵”的分析窗口。
+    2.  **执行特征检测**：使用一组并行的Goertzel滤波器，检测这个1秒窗口内是否存在1200Hz, 1500Hz, 1900Hz, 2300Hz等核心频率的显著能量。
+    3.  **决策与状态转换**：
+        *   **如果未检测到特征**：保持当前状态，等待更多数据。
+        *   **如果检测到特征**：
+            *   记录当前检测窗口的起始点在 `audio_buffer` 中的绝对位置到 `self.signal_activity_detected_at`。
+            *   为了稳定，可以将这个位置**延后0.5秒**（可配置），作为真正的信号收集起点。
+            *   **触发新的API状态** `StreamStatus::SignalActivityDetected` 并打印日志。
+            *   立即将解码器状态切换到 `BufferingForRecognition`。
+
+*   **在 `BufferingForRecognition` 状态下：**
+    1.  **计算待分析数据长度**：计算从 `self.signal_activity_detected_at` 到当前 `audio_buffer` 末尾的样本数量。
+    2.  **多阶段提交**：
+        *   **3秒检查**：如果数据长度**首次**达到并超过3秒，则从 `signal_activity_detected_at` 开始截取一个3秒的切片，提交给中途解码引擎 (`identify_mode_and_initial_sync_params`)。
+        *   **5秒检查**：如果3秒识别失败，且数据长度**首次**达到并超过5秒时，则截取一个5秒的切片（包含面前一检测过的3秒数据，确保PD120和MartinM1模式能正常识别），再次提交给解码引擎。
+        *   **滚动5秒检查**：如果5秒识别仍然失败，则间隔1秒后再次检测。在此后的每个处理周期，只要有新数据进入，就持续从 `signal_activity_detected_at` 截取最新的、不断增长的切片（但分析的窗口仍可限制在5秒数据），反复提交给解码引擎。
+        *   **识别数据缓冲区最大30秒**：保留现在的模式识别缓冲区30秒限制，防止出现数据溢出情况，作为安全余量，以及减少对目前代码的修改量。
+    3.  **决策与状态转换**：
+        *   **如果识别成功**：函数返回 `mode`, `relative_start_pos`, `precise_duration`。我们将 `relative_start_pos` 加上 `signal_activity_detected_at` 得到绝对起始位置，然后执行 `drain` 清理、初始化飞轮，并最终切换到 `DecodingRealtime` 状态。
+        *   **如果识别失败**：保持当前 `BufferingForRecognition` 状态，等待收集更多数据以进行下一次尝试（继续滚动5秒检查）。
+        *   **超时机制**：增加一个超时逻辑，如果在`BufferingForRecognition`状态停留超过10秒仍未识别成功，可以回退到 `ListeningForActivity` 状态，防止因一次错误的“哨兵”触发而卡死。
+
+**B. 对 `src/api.rs` 的修改**
+
+**1. 新增 `StreamStatus` 枚举成员：**
+为了将“哨兵”的状态反馈给上层应用（如Web服务器和前端UI），我们需要在 `StreamStatus` 枚举中添加一个新成员：
+```rust
+pub enum StreamStatus {
+    // ...
+    DetectingSignal { ... },
+    SignalActivityDetected, // 【新增】检测到SSTV信号活动
+    ModeDetected(SstvMode),
+    // ...
+}
+```
+
+**2. 在 `stream_decoder.rs` 中触发回调：**
+当“哨兵”检测到信号活动并准备转换到 `BufferingForRecognition` 状态时，调用 `self.trigger_status_callback(StreamStatus::SignalActivityDetected);`。
+
+#### **3. 风险与约束（重要警告）**
+
+在接下来的代码修改工作中，必须时刻警惕以下几点：
+
+*   **`src/stream_decoder.rs` 的高度复杂性**：该文件是整个流式解码系统的核心，其内部的缓冲区管理 (`audio_buffer`) 与多个外部功能（WebSocket数据流、前端UI状态更新、实时录音 `WavWriter`）紧密耦合。对缓冲区的任何 `drain` 或切片操作都必须极其小心，确保不会破坏其他功能的逻辑。
+*   **最小化修改原则**：本次重构应严格遵守“最小化修改”原则。我们应通过**新增状态**和**新增字段**的方式来实现新逻辑，而不是大规模重写现有函数。特别是，`process_decoding_realtime_state`、`finalize_decoding` 以及与录音相关的 `handle_recording` 等函数不应被触动。
+*   **功能隔离**：重量级的模式识别逻辑 (`identify_mode_and_initial_sync_params`) 及其依赖的时序/结构验证功能位于 `src/unified_decoder.rs` 中，这些代码已经被验证是稳定和准确的。本次修改**严禁**改动 `src/unified_decoder.rs` 中的任何代码，我们的任务只是改变 `src/stream_decoder.rs` 调用它的**方式**和传递给它的**数据**。

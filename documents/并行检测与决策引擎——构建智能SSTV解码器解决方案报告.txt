@@ -1,0 +1,761 @@
+---
+
+### **并行检测与决策引擎——构建智能SSTV解码器解决方案报告**
+
+#### **1. 核心设计哲学：从线性流程到并行情报网络**
+
+**当前困境：**
+您现有的`ModeDecoder`是一个高度优化的**线性工作流**。它假设了一个“完美开局”：一个有效的VIS码必须在音频流的早期被找到，然后它才能据此建立一个绝对的时间基准。当这个假设不成立时（如处理被裁剪的音频），整个系统就会因错误的初始锚定而崩溃。
+
+**解决方案：**
+我们将解码器重构为一个**并行情报网络**，它由三个核心组件构成，持续不断地从音频流中搜集情报，并由一个中心大脑根据情报的可靠性做出决策。
+
+1.  **信令侦听器 (Signal Listeners):** 解码器的“感官”。
+2.  **决策中心 (Decision Hub):** 解码器的“大脑”。
+3.  **解码执行器 (Decoding Executor):** 解码器的“手臂”。
+
+---
+
+#### **2. 组件一：信令侦听器 (Signal Listeners) 的实现**
+
+这些是独立的、轻量级的模块，它们将并行地（逻辑上）分析进入的音频流。
+
+**a. `VisDetector` (VIS码侦听器)**
+
+*   **现有基础：** 您在 `vis_detector.rs` 中的实现已经是该侦听器的完美原型。
+*   **职责：** 寻找一个完整的、符合协议的VIS码头序列。
+*   **输出定义：** 当检测成功，它应生成一个明确的事件。我们可以在一个新的`events.rs`文件中定义这个事件：
+    ```rust
+    // file: events.rs
+    use crate::sstv::SstvMode;
+
+    pub enum SignalEvent {
+        VisCodeDetected {
+            mode: SstvMode,
+            end_position: usize, // VIS码停止位的结束样本位置
+            confidence: f32,
+        },
+        StableSyncDetected {
+            line_duration_ms: usize,
+            current_sync_pos: usize,
+            confidence: f32,
+        },
+        FskIdDecoded {
+            mode: SstvMode,
+        },
+    }
+    ```
+
+**b. `SyncDetector` (裸同步脉冲侦听器) 与 `PeriodHistogram`**
+
+*   **职责：** 实现“无VIS码模式猜测”的核心。它寻找稳定重复的1200Hz脉冲，并统计其周期。
+*   **`PeriodHistogram` 的实现 (可添加在 `dsp_tools.rs` 中):**
+    ```rust
+    // In dsp_tools.rs.05.txt
+    use std::collections::HashMap;
+
+    pub struct PeriodHistogram {
+        counts: HashMap<usize, usize>, // Key: 周期(ms), Value: 出现次数
+        last_pulse_position: Option<usize>,
+        sample_rate: f64,
+    }
+
+    impl PeriodHistogram {
+        pub fn new(sample_rate: f64) -> Self {
+            Self {
+                counts: HashMap::new(),
+                last_pulse_position: None,
+                sample_rate,
+            }
+        }
+
+        pub fn add_pulse(&mut self, pulse_position: usize) {
+            if let Some(last_pos) = self.last_pulse_position {
+                let sample_interval = pulse_position - last_pos;
+                let period_ms = (sample_interval as f64 / self.sample_rate * 1000.0).round() as usize;
+                
+                // 将相近的周期合并，例如合并±2ms的抖动
+                let mut merged = false;
+                for i in -2..=2 {
+                    let key_to_check = (period_ms as i32 + i) as usize;
+                    if self.counts.contains_key(&key_to_check) {
+                        *self.counts.get_mut(&key_to_check).unwrap() += 1;
+                        merged = true;
+                        break;
+                    }
+                }
+                if !merged {
+                    *self.counts.entry(period_ms).or_insert(0) += 1;
+                }
+            }
+            self.last_pulse_position = Some(pulse_position);
+        }
+
+        pub fn analyze(&self) -> Option<(usize, f32)> { // 返回 (最佳周期ms, 置信度)
+            let total_votes: usize = self.counts.values().sum();
+            if total_votes < 15 { return None; }
+
+            if let Some((&best_period, &max_votes)) = self.counts.iter().max_by_key(|&(_, count)| count) {
+                let confidence = max_votes as f32 / total_votes as f32;
+                if confidence > 0.7 { // 要求一个周期占70%以上的票数
+                    return Some((best_period, confidence));
+                }
+            }
+            None
+        }
+    }
+    ```
+*   **`SyncDetector` 的实现 (可添加在新文件 `sync_detector.rs` 中):**
+    ```rust
+    // file: sync_detector.rs
+    use crate::dsp_tools::{Goertzel, PeriodHistogram};
+    // ...
+    pub struct SyncDetector {
+        goertzel_1200: Goertzel,
+        histogram: PeriodHistogram,
+        sample_rate: f64,
+        // ...
+    }
+    // 它需要一个 `process_chunk` 方法，在其中滑动Goertzel检测器，
+    // 找到脉冲后调用 self.histogram.add_pulse(position)。
+    ```
+
+**c. `FskIdDetector` (FSK-ID侦听器)**
+
+*   **职责：** 解码图像末尾的文本ID，提供最权威的模式信息。
+*   **实现技术：**
+    1.  **状态机：** 内部使用一个状态机（`SearchingPreamble`, `DecodingBits`, `AssemblingBytes`）。
+    2.  **FSK解调：** 使用两个`Goertzel`实例，一个用于“0”频率（例如1500Hz），一个用于“1”频率（例如1700Hz）。在每个码元（symbol）的时间窗口内，比较两者能量大小来确定比特值。
+    3.  **字节重组：** 将解调出的比特流按8-N-1串口协议（8个数据位，无校验，1个停止位）重组成字节。
+    4.  **字符串解析：** 将字节流解码为UTF-8字符串，并用`split`或`regex`解析出其中的模式名称。
+*   **输出：** `SignalEvent::FskIdDecoded { mode: SstvMode }`。
+
+---
+
+#### **3. 组件三：解码执行器 (Decoding Executor) - `ModeDecoder`的职责变更**
+
+您现有的`ModeDecoder`将从一个全能的解码器，转变为一个只负责**执行**解码任务的“手臂”。
+
+**`find_sync_point_robust` 函数的重新定位：**
+*   **新职责：** 它不再用于从未知位置推算绝对零点。它的唯一、宝贵的用途是进行**SKEW（时钟漂移）校准**。
+*   **使用场景：** 只有在`Decision Hub`通过VIS码确定了**绝对的第0行锚点**之后，才会调用此函数。
+*   **调用方式：** `find_sync_point_robust(absolute_line_0_start, 5, ...)`。从已知的第0行开始，向后扫描5行就足以计算出精确的行长。它返回的`precise_line_duration`将被用于初始化飞轮，而返回的`initial_data_start_point`将被**忽略**，因为我们已经有了更可靠的锚点。
+
+**`search_for_leader_tone` 函数的处理：**
+*   **结论：** 这个函数在新的架构中**完全冗余，应予以删除**。
+*   **理由：** `VisDetector`负责处理完整的校准头，而`SyncDetector`负责寻找裸同步脉冲。1900Hz的前导音本身不提供任何VIS码或同步脉冲无法提供的、可用于决策的独特信息。删除它能简化逻辑。
+
+---
+
+#### **4. 组件二：决策中心 (Decision Hub) - `UnifiedSstvDecoder`的实现**
+
+这是将所有组件粘合在一起的“大脑”。它可以在`unified_decoder.rs`中实现。
+
+**`UnifiedSstvDecoder` 结构体定义：**
+```rust
+// file: unified_decoder.rs
+use crate::events::SignalEvent;
+use crate::vis_detector::VisDetector;
+use crate::sync_detector::SyncDetector;
+use crate::fsk_detector::FskIdDetector;
+use crate::mode_decoders::ModeDecoder;
+// ...
+
+enum HubState<'a> {
+    Listening,
+    ModeLocked { mode: SstvMode },
+    Decoding { decoder: ModeDecoder<'a> },
+    Finished,
+}
+
+pub struct UnifiedSstvDecoder {
+    state: HubState<'static>, // 需要处理生命周期
+    audio_buffer: Vec<f32>,
+    sample_rate: f64,
+    
+    // 持有所有侦听器
+    vis_detector: VisDetector,
+    sync_detector: SyncDetector,
+    fsk_detector: FskIdDetector,
+}
+```
+*注意：* `ModeDecoder`的生命周期`'a`在这里是一个挑战。最干净的解决方案是重构`ModeDecoder`，使其不再持有对外部`samples`的引用，而是在其`process_line`等方法中接收音频切片作为参数。
+
+**`UnifiedSstvDecoder` 的核心决策逻辑 (伪代码):**
+```rust
+// UnifiedSstvDecoder::process_chunk(&mut self, new_chunk: &[f32])
+pub fn process_chunk(&mut self, new_chunk: &[f32]) {
+    self.audio_buffer.extend_from_slice(new_chunk);
+
+    loop {
+        match self.state {
+            HubState::Listening => {
+                // 1. 并行运行所有侦听器
+                let vis_event = self.vis_detector.process(&self.audio_buffer);
+                let sync_event = self.sync_detector.process(&self.audio_buffer);
+                let fsk_event = self.fsk_detector.process(&self.audio_buffer);
+
+                // 2. 按优先级决策
+                if let Some(fsk_result) = fsk_event {
+                    // 最高优先级：立即锁定模式，等待下一个同步脉冲
+                    self.state = HubState::ModeLocked { mode: fsk_result.mode };
+                } 
+                else if let Some(vis_result) = vis_event {
+                    // 次高优先级：完美开局
+                    println!("决策：VIS码优先，模式为 {:?}", vis_result.mode);
+                    
+                    // a. 创建一个临时的ModeDecoder来计算精确行长
+                    let mut temp_decoder = ModeDecoder::new(&self.audio_buffer, self.sample_rate, vis_result.mode);
+                    let (precise_duration, _) = temp_decoder.find_sync_point_robust(
+                        vis_result.end_position, 5, ...
+                    ).unwrap_or((vis_result.mode.get_spec().line_time, 0.0));
+
+                    // b. 找到绝对的第0行数据起点
+                    let line_0_start = temp_decoder.find_sync_pulse(vis_result.end_position.., ...).unwrap();
+                    
+                    // c. 创建用于解码的ModeDecoder实例
+                    let mut final_decoder = ModeDecoder::new(&self.audio_buffer, ...);
+                    final_decoder.initialize_flywheel(line_0_start, precise_duration);
+                    
+                    self.state = HubState::Decoding { decoder: final_decoder };
+                }
+                else if let Some(sync_result) = sync_event {
+                    // 最低优先级：中途加入
+                    if let Some(guessed_mode) = self.match_duration_to_mode(sync_result.line_duration_ms) {
+                        println!("决策：同步周期优先，猜测模式为 {:?}", guessed_mode);
+                        
+                        // a. 创建解码器
+                        let mut decoder = ModeDecoder::new(&self.audio_buffer, ...);
+                        // b. 用理论行长和当前位置初始化飞轮
+                        decoder.initialize_flywheel(sync_result.current_sync_pos, guessed_mode.get_spec().line_time);
+                        
+                        self.state = HubState::Decoding { decoder };
+                    }
+                }
+            },
+
+            HubState::Decoding { ref mut decoder } => {
+                // 调用decoder的流式处理方法，解码缓冲区中所有可用的完整行
+                decoder.process_available_lines()?;
+            },
+            // ... 其他状态处理
+        }
+        // break if no more progress can be made
+    }
+}
+```
+
+**总结：**
+这份报告为您提供了一个从当前代码平滑过渡到专业级“并行检测与决策引擎”的详细蓝图。它明确了每个现有组件的新职责，定义了需要新增的核心模块（如`PeriodHistogram`和`FskIdDetector`），并给出了决策中心的核心逻辑。通过这种方式，您的解码器将获得处理各种不完美真实信号所需的智能和鲁棒性。
+
+——————————————————————————
+
+具体代码重构方案
+根据我对现有代码和新方案的理解，我制定了以下分步重构计划。此计划旨在以最清晰、风险最低的方式实现新架构。
+
+第一阶段：奠定基础——定义事件与创建新侦听器
+
+此阶段的目标是建立新架构所需的基础数据结构和全新的“裸同步脉冲”侦听器。
+
+创建 events.rs 模块:
+
+目的: 定义一个统一的事件枚举 SignalEvent，用于所有侦听器与决策中心之间的通信。
+内容:
+// src/events.rs
+use crate::sstv::SstvMode;
+
+#[derive(Debug, Clone)]
+pub enum SignalEvent {
+    /// 侦测到一个完整的VIS码
+    VisCodeDetected {
+        mode: SstvMode,
+        end_position: usize, // VIS码停止位的结束样本位置
+        confidence: f32,
+    },
+    /// 侦测到稳定重复的同步脉冲
+    StableSyncDetected {
+        line_duration_ms: usize, // 猜测的行周期（毫秒）
+        current_sync_pos: usize, // 最新一个同步脉冲的位置
+        confidence: f32,         // 周期直方图的置信度
+    },
+    // FSK-ID事件为未来扩展保留
+    // FskIdDecoded { ... },
+}
+
+rust
+
+
+增强 dsp_tools.rs:
+
+目的: 加入 PeriodHistogram（周期直方图）工具，这是裸同步脉冲侦听器的核心。
+实现: 将方案文档中描述的 PeriodHistogram 结构体及其 new, add_pulse, analyze 方法完整添加到 dsp_tools.rs 中。它将负责统计同步脉冲之间的周期并找出最可能的值。
+创建 sync_detector.rs 模块:
+
+目的: 创建全新的 SyncDetector（裸同步脉冲侦听器）。
+结构:
+// src/sync_detector.rs
+pub struct SyncDetector {
+    goertzel_1200: Goertzel,
+    histogram: PeriodHistogram,
+    // ... 其他状态
+}
+
+rust
+
+
+核心逻辑: 实现一个 process_chunk 方法，该方法在音频块上滑动Goertzel检测器以寻找1200Hz的同步脉冲。每当找到一个脉冲，就调用 histogram.add_pulse()。在处理完块之后，调用 histogram.analyze()，如果结果可信，就根据周期猜测SSTV模式，并生成一个 SignalEvent::StableSyncDetected 事件。
+
+
+第二阶段：改造现有组件以适应新架构
+
+此阶段的目标是修改我们现有的模块，使其从“决策者”转变为“情报员”或“执行者”。
+
+改造 vis_detector.rs:
+
+目的: 将其从流程控制器改造为纯粹的“VIS码情报员”。
+修改: 其主函数 detect_vis_code 不再返回 Result 来中断流程，而是应该在一个循环中持续扫描，并返回一个 Vec<SignalEvent>，其中包含在音频中找到的所有可能的 VisCodeDetected 事件。
+重构 mode_decoders.rs:
+
+目的: 将 ModeDecoder 改造为纯粹的“解码执行器”。
+修改:
+删除 search_for_leader_tone 函数: 如方案文档所述，此函数在新架构中功能冗余。
+重新定位 find_sync_point_robust 函数: 此函数的逻辑将从 ModeDecoder 中移出，由更高层的“决策中心”在获得VIS码后调用，其唯一目的是进行SKEW（时钟漂移）校准。
+简化 ModeDecoder: 它不再负责任何形式的搜索或初始同步。它将被简化，只接受一个确定的模式、一个绝对的解码起始点和一个精确的行长来初始化飞轮，然后专心解码。
+
+
+第三阶段：构建大脑——实现决策中心
+
+这是整个重构的核心，我们将彻底重写 UnifiedSstvDecoder。
+
+重写 unified_decoder.rs:
+目的: 将其打造为新的“决策中心”。
+新结构:
+// src/unified_decoder.rs
+enum HubState {
+    Listening, // 正在监听事件
+    Decoding,  // 已锁定模式，正在解码
+    Finished,
+}
+
+pub struct UnifiedSstvDecoder {
+    state: HubState,
+    audio_buffer: Vec<f32>,
+    vis_detector: VisDetector,
+    sync_detector: SyncDetector,
+    active_decoder: Option<ModeDecoder>,
+    // ...
+}
+
+rust
+
+
+核心逻辑:
+实现一个主处理循环（例如 process() 或 decode()），该循环将驱动整个状态机。
+在 Listening 状态下，并行调用 vis_detector 和 sync_detector，收集所有 SignalEvent。
+实现决策逻辑:
+高优先级: 如果收到 VisCodeDetected 事件，立即信任它。使用它提供的模式和起始点，调用（已移出的）find_sync_point_robust 计算精确行长，然后初始化 ModeDecoder 并切换到 Decoding 状态。
+低优先级: 如果没有VIS事件，但收到了可信的 StableSyncDetected 事件，则根据其周期猜测模式，使用理论行长初始化 ModeDecoder，并切换到 Decoding 状态。这是解决“中途解码”问题的关键。
+在 Decoding 状态下，持续将音频数据喂给 active_decoder 进行解码，直到解码完成。
+预期成果：
+
+完成以上重构后，elfRadio-SSTV-Decoder 将能够：
+
+完美兼容现有功能： 对于标准的WAV文件，VisDetector 将提供高优先级事件，解码流程与之前一样稳定。
+解决核心痛点： 对于开头被裁剪的音频，SyncDetector 将能够通过分析裸同步脉冲的周期来“猜测”出SSTV模式，并从音频流的中间位置启动解码，从而解决图像偏移问题。
+架构具备高度可扩展性： 未来可以轻松加入更多的“侦听器”（如FSK-ID解码器），进一步提升解码的智能性和准确性。
+
+
+————————————————————————
+
+
+## 深度架构分析与解决方案讨论
+
+### 1. **当前架构状态评估**
+
+通过对代码的全面分析，我发现当前实现已经具备了**并行检测与决策引擎**的基础框架，但存在关键的逻辑缺陷：
+
+**已实现的核心组件**：
+- ✅ **VIS检测器** (`vis_detector.rs`)：能够可靠检测标准SSTV信号的VIS码
+- ✅ **同步检测器** (`sync_detector.rs`)：具备裸同步脉冲检测和周期分析能力
+- ✅ **统一决策中心** (`unified_decoder.rs`)：实现了分层决策逻辑
+- ✅ **飞轮同步模型** (`mode_decoders.rs`)：完整的预测-校正机制
+- ✅ **高性能PLL** (`dsp_tools.rs`)：自适应锁相环频率跟踪
+
+**关键缺陷**：
+- ❌ **锚点搜索逻辑错误**：`find_first_sync_after_vis`返回值的语义混乱
+- ❌ **前导音搜索过于严格**：导致标准文件也会失败
+- ❌ **决策树不完整**：缺乏从"VIS检测失败"到"中途解码"的平滑过渡
+
+### 2. **关于 `find_first_sync_after_vis` 功能融合的深度分析**
+
+**当前实现分析**：
+```rust
+fn find_first_sync_after_vis(&mut self, vis_end_sample: usize, spec: &ModeSpec) -> Result<usize> {
+    // 返回第一个同步脉冲的数据起始点（脉冲结束位置）
+    Ok(pulse_start + pulse_duration_samples)
+}
+```
+
+**与中途识别的关系**：
+1. **功能重叠度：高度相似**
+   - `find_first_sync_after_vis`：在已知VIS码后搜索第一个同步脉冲
+   - `sync_detector.process_chunk`：在未知位置搜索稳定的同步脉冲模式
+   - 两者都使用Goertzel算法检测1200Hz信号
+
+2. **技术差异**：
+   - **搜索策略**：前者是"单点精确搜索"，后者是"全域统计分析"
+   - **返回结果**：前者返回具体位置，后者返回周期模式
+   - **适用场景**：前者用于"有锚点的定位"，后者用于"无锚点的猜测"
+
+3. **融合可行性：完全可行**
+   - 可以将两者合并为一个更智能的**"渐进式同步搜索器"**
+   - 根据输入参数自动在"精确模式"和"统计模式"间切换
+
+### 3. **最鲁棒解码流程的架构设计**
+
+基于并行检测与决策引擎的理念，我设计了一个**四级降级决策流程**：
+
+#### **第一级：标准路径（VIS + 前导音）**
+```
+VIS检测成功 → 前导音搜索 → 精确锚定 → 飞轮初始化 → 完美解码
+```
+- **适用于**：标准、完整的SSTV音频文件
+- **成功率**：95%+ 的标准文件
+- **关键优化**：放宽前导音检测条件，确保不会因过度严格而错失标准信号
+
+#### **第二级：降级路径（VIS + 同步脉冲搜索）**
+```
+VIS检测成功 → 前导音失败 → 直接同步脉冲搜索 → 锚定 → 解码
+```
+- **适用于**：VIS码完整但前导音质量差的文件
+- **关键实现**：修复`find_first_sync_after_vis`的语义，确保返回**真正的第0行同步脉冲位置**
+
+#### **第三级：中途识别路径（无VIS，周期猜测）**
+```
+VIS检测失败 → 全域同步脉冲分析 → 周期匹配 → 模式猜测 → 飞轮初始化 → 解码
+```
+- **适用于**：头部被裁剪的SSTV音频文件
+- **关键技术**：`sync_detector` + `match_duration_to_mode` 的智能组合
+
+#### **第四级：实时流式路径（专为无线电接收设计）**
+```
+实时音频流 → 并行VIS/同步检测 → 动态模式锁定 → 逐行流式解码
+```
+- **适用于**：实时无线电接收，信号可能随时开始/中断
+- **技术特点**：完全无状态，可从任意时刻开始解码
+
+### 4. **关键优化策略**
+
+#### **A. 前导音搜索的智能化改进**
+**当前问题**：检测条件过于严格（要求50ms持续信号）
+**优化方案**：
+- **降低持续时间要求**：从50ms降至20-30ms
+- **引入频率容差**：允许1900Hz±50Hz的频率偏移
+- **多阈值验证**：使用梯度阈值而非固定阈值
+- **噪声自适应**：根据音频的整体信噪比动态调整检测灵敏度
+
+#### **B. 锚点定位的语义澄清**
+**核心修复**：明确区分"搜索起点"和"解码锚点"
+```rust
+// 修复后的逻辑伪代码
+let search_start_position = get_search_start_from_vis_or_estimate();
+let first_sync_pulse_position = find_first_sync_pulse_at(search_start_position);
+let (precise_duration, line_0_data_start) = find_sync_point_robust_from_sync_position(first_sync_pulse_position);
+flywheel.initialize(line_0_data_start, precise_duration);
+```
+
+#### **C. 同步检测器的增强融合**
+**融合策略**：
+- **统一接口**：`enhanced_sync_searcher(mode, search_params)`
+- **多策略支持**：精确搜索、统计分析、混合模式
+- **智能降级**：从精确模式自动降级到统计模式
+
+### 5. **技术实现的关键考虑**
+
+#### **搜索窗口的科学设定**
+- **VIS后搜索窗口**：`1.5 * line_time`（当前已正确）
+- **前导音最大长度**：`300ms`（覆盖所有已知模式）
+- **同步脉冲搜索范围**：`2.0 * line_time`（足够容错）
+
+#### **错误处理的渐进策略**
+- **不立即失败**：单一检测失败不应中断整个流程
+- **日志完整性**：每个决策点都应有清晰的日志输出
+- **用户友好**：最终错误信息应指导用户如何改进音频质量
+
+#### **性能优化**
+- **并行检测**：VIS和同步检测可以并行运行
+- **早期终止**：一旦找到可靠信号就停止搜索
+- **内存效率**：避免重复的Goertzel实例创建
+
+### 6. **最终架构优势**
+
+这个四级决策架构的核心优势：
+
+1. **完全向后兼容**：标准文件的解码路径完全不变
+2. **智能降级**：自动适应各种质量的音频文件
+3. **实时就绪**：第四级路径为实时应用奠定基础
+4. **高度鲁棒**：即使在极端条件下也能尝试解码
+5. **性能优化**：并行检测确保快速响应
+
+通过这种设计，解码器将真正成为一个"智能的、自适应的SSTV信号处理引擎"，既能完美处理标准信号，又能智能应对各种非标准、不完整的实际接收场景。
+
+
+————————————————————————————————————
+
+# elfRadio-SSTV-Decoder 重构修改计划
+
+## 总体目标
+实现四级降级决策流程的智能SSTV解码器，支持标准文件完美解码和非标准文件中途识别解码。
+
+## 详细修改步骤
+
+### **步骤1：修复核心锚点定位逻辑（Critical Fix）**
+**目标**：解决飞轮初始化位置错误的根本问题
+
+**修改文件**：`src/unified_decoder.rs`
+
+**修改内容**：
+1. **重构 `decode_auto()` 中的 HIERARCHICAL ANCHOR SEARCH 逻辑**
+   - 明确区分"搜索起始位置"和"第0行同步脉冲位置"两个概念
+   - 修复当前将"数据起点"误用为"搜索起点"的错误
+
+2. **修改锚点搜索流程**：
+   ```rust
+   // 当前错误逻辑：
+   let anchor_position = match search_for_leader_tone() { ... };
+   find_sync_point_robust(anchor_position, ...);
+   
+   // 修复后正确逻辑：
+   let search_start_position = determine_search_start_position(vis_end, spec);
+   let first_sync_pulse_position = find_first_sync_pulse_position(search_start_position);
+   let (precise_duration, line_0_data_start) = find_sync_point_robust_from_sync_pulse(first_sync_pulse_position);
+   ```
+
+3. **新增辅助函数**：
+   - `determine_search_start_position()` - 智能确定搜索起始位置
+   - `find_first_sync_pulse_position()` - 统一的第0行同步脉冲定位
+
+**预期Cargo Check结果**：✅ 通过，无警告无错误
+
+---
+
+### **步骤2：优化前导音搜索算法（Performance Enhancement）**
+**目标**：降低前导音检测的严格程度，提高标准文件的成功率
+
+**修改文件**：`src/unified_decoder.rs`
+
+**修改内容**：
+1. **放宽 `search_for_leader_tone()` 的检测条件**：
+   - 持续时间要求：50ms → 20ms
+   - 引入频率容差：1900Hz ± 75Hz
+   - 降低能量阈值：1.5倍 → 1.2倍
+   - 添加噪声自适应逻辑
+
+2. **改进搜索算法**：
+   - 使用滑动窗口平均代替固定阈值
+   - 引入信号质量评估机制
+   - 添加多候选位置评分系统
+
+3. **增强日志输出**：
+   - 详细的搜索过程日志
+   - 候选位置的质量评分
+   - 失败原因的具体诊断
+
+**预期Cargo Check结果**：✅ 通过，可能有未使用变量警告（正常）
+
+---
+
+### **步骤3：重构find_sync_point_robust调用逻辑（Architecture Fix）**
+**目标**：确保鲁棒同步算法从正确的位置开始扫描
+
+**修改文件**：`src/unified_decoder.rs`, `src/mode_decoders.rs`
+
+**修改内容**：
+1. **修复 `find_sync_point_robust()` 的参数语义**：
+   - 明确第一个参数是"第0行同步脉冲位置"而非"搜索起始位置"
+   - 调整搜索窗口计算逻辑
+   - 修复minimum_sync_point的使用方式
+
+2. **在 `mode_decoders.rs` 中添加验证逻辑**：
+   - 验证传入的同步脉冲位置的合理性
+   - 添加边界检查和异常处理
+   - 优化线性回归算法的鲁棒性
+
+3. **改进返回值处理**：
+   - 确保返回的`initial_data_start_point`是真正的第0行数据起点
+   - 添加返回值的合理性验证
+
+**预期Cargo Check结果**：✅ 通过，可能有函数签名变更的警告
+
+---
+
+### **步骤4：集成智能备用策略（Fallback Integration）**
+**目标**：当前导音搜索失败时，无缝切换到同步脉冲搜索
+
+**修改文件**：`src/unified_decoder.rs`
+
+**修改内容**：
+1. **重构 `find_first_sync_after_vis()` 函数**：
+   - 修复返回值语义：返回同步脉冲起始位置而非数据起点
+   - 优化搜索窗口和步长
+   - 添加搜索质量评估
+
+2. **实现智能决策树**：
+   ```rust
+   // 决策流程伪代码
+   match search_for_leader_tone(vis_end, spec) {
+       Ok(leader_end) => {
+           // 路径1：基于前导音的精确定位
+           find_first_sync_near_leader_end(leader_end)
+       },
+       Err(_) => {
+           println!("[DECISION] 前导音搜索失败，切换到同步脉冲搜索");
+           // 路径2：直接搜索第一个同步脉冲
+           find_first_sync_after_vis(vis_end, spec)
+       }
+   }
+   ```
+
+3. **添加策略选择日志**：
+   - 记录使用的定位策略
+   - 输出置信度评分
+   - 提供调试信息
+
+**预期Cargo Check结果**：✅ 通过，无警告无错误
+
+---
+
+### **步骤5：引入中途识别决策分支（Mid-stream Detection）**
+**目标**：当VIS检测失败时，启用基于同步脉冲周期的模式猜测
+
+**修改文件**：`src/unified_decoder.rs`, `src/sync_detector.rs`
+
+**修改内容**：
+1. **在 `decode_auto()` 中添加第三级决策路径**：
+   ```rust
+   // VIS检测失败后的处理
+   if vis_events.is_empty() {
+       println!("[DECISION] VIS检测失败，启动中途识别模式");
+       let sync_events = self.detect_sync_events();
+       if let Some(stable_sync) = sync_events.into_iter().find(|e| matches!(e, SignalEvent::StableSyncDetected { .. })) {
+           // 基于周期猜测模式并解码
+       }
+   }
+   ```
+
+2. **增强 `sync_detector.rs` 的功能**：
+   - 优化周期直方图算法
+   - 提高置信度计算的准确性
+   - 添加噪声容忍度
+
+3. **完善 `match_duration_to_mode()` 函数**：
+   - 扩大容差范围
+   - 添加模式优先级排序
+   - 提供多候选模式支持
+
+**预期Cargo Check结果**：✅ 通过，可能有条件编译警告
+
+---
+
+### **步骤6：优化并行检测性能（Performance Optimization）**
+**目标**：实现VIS和同步检测的真正并行处理
+
+**修改文件**：`src/unified_decoder.rs`
+
+**修改内容**：
+1. **重构检测器调用逻辑**：
+   - 将VIS和同步检测改为并行执行
+   - 使用rayon或tokio实现并发
+   - 优化内存使用和计算效率
+
+2. **实现检测结果融合**：
+   - 设计事件优先级系统
+   - 实现多信号源的置信度加权
+   - 添加冲突检测和解决机制
+
+3. **添加性能监控**：
+   - 测量各检测器的执行时间
+   - 监控内存使用情况
+   - 提供性能调优建议
+
+**预期Cargo Check结果**：✅ 通过，可能有async相关的依赖警告
+
+---
+
+### **步骤7：完善错误处理和日志系统（Robustness Enhancement）**
+**目标**：提供清晰的错误诊断和用户友好的反馈
+
+**修改文件**：`src/unified_decoder.rs`, `src/error.rs`
+
+**修改内容**：
+1. **扩展错误类型定义**：
+   ```rust
+   // 在error.rs中添加
+   #[error("锚点定位失败: {strategy} - {reason}")]
+   AnchorLocationFailed { strategy: String, reason: String },
+   
+   #[error("信号质量不足: SNR={snr}dB, 最小要求={min_snr}dB")]
+   InsufficientSignalQuality { snr: f32, min_snr: f32 },
+   ```
+
+2. **实现分级日志系统**：
+   - ERROR：致命错误，解码完全失败
+   - WARN：降级处理，影响质量但可继续
+   - INFO：正常流程信息
+   - DEBUG：详细调试信息
+
+3. **添加解码报告功能**：
+   - 生成详细的解码过程报告
+   - 提供信号质量评估
+   - 给出优化建议
+
+**预期Cargo Check结果**：✅ 通过，可能有未使用的错误变体警告
+
+---
+
+### **步骤8：集成测试和验证（Integration Testing）**
+**目标**：确保所有修改协同工作，不影响现有功能
+
+**修改文件**：`examples/multi_format_decode.rs`, 新增测试文件
+
+**修改内容**：
+1. **添加回归测试**：
+   - 验证所有已知工作的音频文件仍能正确解码
+   - 测试各种边界条件和错误情况
+   - 验证性能指标未退化
+
+2. **添加新功能测试**：
+   - 测试中途识别功能
+   - 验证四级决策流程
+   - 测试并行检测性能
+
+3. **完善示例程序**：
+   - 添加详细的解码过程展示
+   - 提供不同模式的使用示例
+   - 集成性能基准测试
+
+**预期Cargo Check结果**：✅ 通过，可能有测试相关的依赖警告
+
+---
+
+## 总体执行策略
+
+### **优先级顺序**：
+1. **步骤1-3**：核心修复，解决当前的关键Bug
+2. **步骤4-5**：功能增强，实现智能决策
+3. **步骤6-7**：性能和鲁棒性优化
+4. **步骤8**：验证和测试
+
+### **质量保证**：
+- 每个步骤完成后立即进行cargo check
+- 核心功能修改后进行单元测试
+- 重要里程碑后进行集成测试
+- 保持现有API的向后兼容性
+
+### **风险控制**：
+- 在feature分支中进行开发
+- 每个步骤后创建检查点
+- 保留回滚路径
+- 详细记录修改原因和影响
+
+这个计划确保了修改的渐进性和可控性，同时实现了从当前单一解码路径到智能四级决策引擎的完整升级。

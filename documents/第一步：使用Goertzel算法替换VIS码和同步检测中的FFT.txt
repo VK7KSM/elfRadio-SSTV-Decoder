@@ -1,0 +1,139 @@
+---
+
+### **第一步：使用Goertzel算法替换VIS码和同步检测中的FFT**
+
+此阶段的目标是替换所有用于检测**固定频率**的`analyze_frequency`调用，以大幅提升性能。
+
+#### **步骤1：在 `freq_analyzer` 模块中实现Goertzel检测器**
+
+我们将创建一个可重用的`Goertzel`结构体。
+
+**代码实现 (`freq_analyzer_4.rs.txt`):**
+
+```rust
+// 在文件顶部或其他合适位置添加Goertzel结构体
+use crate::error::Result; // 确保Result在作用域内
+
+/// Goertzel算法检测器，用于高效检测单个频率的能量
+pub struct Goertzel {
+    k: f64,
+    cosine: f64,
+    s1: f64,
+    s2: f64,
+    n: usize,
+    count: usize,
+}
+
+impl Goertzel {
+    /// 创建一个新的Goertzel实例
+    ///
+    /// # Arguments
+    /// * `sample_rate` - 音频采样率
+    /// * `target_freq` - 要检测的目标频率
+    /// * `block_size` - 处理的音频块大小 (N)
+    pub fn new(sample_rate: f64, target_freq: f64, block_size: usize) -> Self {
+        let k = (0.5 + (block_size as f64 * target_freq) / sample_rate);
+        let omega = (2.0 * std::f64::consts::PI * k) / block_size as f64;
+        Self {
+            k: k,
+            cosine: 2.0 * omega.cos(),
+            s1: 0.0,
+            s2: 0.0,
+            n: block_size,
+            count: 0,
+        }
+    }
+
+    /// 重置检测器状态，以便重用
+    pub fn reset(&mut self) {
+        self.s1 = 0.0;
+        self.s2 = 0.0;
+        self.count = 0;
+    }
+
+    /// 处理单个音频样本
+    pub fn process_sample(&mut self, sample: f32) {
+        if self.count >= self.n { return; }
+        let s0 = sample as f64 + self.cosine * self.s1 - self.s2;
+        self.s2 = self.s1;
+        self.s1 = s0;
+        self.count += 1;
+    }
+
+    /// 计算并返回当前块中目标频率的能量（幅度的平方）
+    pub fn get_magnitude_squared(&self) -> f64 {
+        // 确保处理了足够的样本
+        if self.count < self.n { return 0.0; }
+        // 最终的DFT计算步骤
+        self.s1 * self.s1 + self.s2 * self.s2 - self.cosine * self.s1 * self.s2
+    }
+}
+```
+
+#### **步骤2：重构 `vis_detector.rs.txt`**
+
+用Goertzel替换`find_header`中的FFT调用。
+
+**代码修改建议 (`vis_detector.rs.txt` -> `VisDetector`):**
+
+1.  在`VisDetector`结构体中添加Goertzel实例：
+    ```rust
+    pub struct VisDetector {
+        freq_analyzer: FrequencyAnalyzer, // 暂时保留，或移除
+        sample_rate: f64,
+        // --- 新增Goertzel检测器 ---
+        goertzel_1200: Goertzel,
+        goertzel_1900: Goertzel,
+    }
+    ```
+
+2.  修改`VisDetector::new`：
+    ```rust
+    impl VisDetector {
+        pub fn new(sample_rate: u32) -> Self {
+            let sample_rate_f64 = sample_rate as f64;
+            // VIS Header窗口大小为10ms
+            let window_samples = (0.010 * sample_rate_f64).round() as usize;
+
+            Self {
+                freq_analyzer: FrequencyAnalyzer::new(sample_rate_f64),
+                sample_rate: sample_rate_f64,
+                goertzel_1200: Goertzel::new(sample_rate_f64, 1200.0, window_samples),
+                goertzel_1900: Goertzel::new(sample_rate_f64, 1900.0, window_samples),
+            }
+        }
+        // ...
+    }
+    ```
+
+3.  重写`find_header`的核心循环：
+    ```rust
+    // find_header in vis_detector.rs.txt
+    // ...
+    for current_sample in (0..samples.len() - header_size_samples).step_by(jump_samples) {
+        // ...
+        // --- 替换FFT分析 ---
+        self.goertzel_1900.reset();
+        self.goertzel_1200.reset();
+        for &s in leader_1_area { self.goertzel_1900.process_sample(s); }
+        let p1 = self.goertzel_1900.get_magnitude_squared();
+
+        self.goertzel_1200.reset();
+        for &s in break_area { self.goertzel_1200.process_sample(s); }
+        let p2 = self.goertzel_1200.get_magnitude_squared();
+        
+        // ... 对Leader2和VISStart重复此过程
+        // --- 比较能量而不是频率 ---
+        // 你需要找到一个合适的能量阈值，或者比较1900Hz和1200Hz的能量哪个更大
+    }
+    ```
+    *注意：* 你需要用Goertzel重写`decode_vis_bits`的逻辑，比较1100Hz和1300Hz的能量。
+
+#### **步骤3：重构 `mode_decoders_2.rs.txt`**
+
+用Goertzel替换`find_sync_pulse`中的FFT调用。
+
+**代码修改建议 (`mode_decoders_2.rs.txt`):**
+这个修改与VIS检测器类似，在`ModeDecoder`中持有一个为1200Hz配置的Goertzel实例，然后在`find_sync_pulse`中用它来计算能量，从而找到同步脉冲。
+
+---

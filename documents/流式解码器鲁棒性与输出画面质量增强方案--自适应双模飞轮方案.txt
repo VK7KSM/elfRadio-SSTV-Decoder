@@ -1,0 +1,250 @@
+---
+
+### **技术规格文档：流式解码器鲁棒性与输出画面质量增强方案**
+
+#### **1. 概述与目标**
+
+**1.1. 当前问题:**
+`elfRadio-SSTV-Decoder` 的流式解码功能（`StreamDecoder`）虽然实现了高准确率的模式识别，但在图像质量方面存在两大核心问题：
+1.  **几何不稳定性:** 解码出的图像存在明显的逐行水平抖动（Jitter）和长期的整体倾斜（SKEW）。
+2.  **全局校正不可靠:** “全局校正”功能在流式解码场景下经常失效，或产生撕裂、错误的图像。
+
+**1.2. 核心目标:**
+本次重构的核心目标是，通过对飞轮同步逻辑和缓冲区管理策略的精确重构，彻底解决上述问题，使实时流式解码的图像几何稳定性与质量，达到甚至超越高质量的本地文件解码。
+
+**1.3. 解决方案概要:**
+我们将通过两项相互关联的重大修改来实现此目标：
+1.  **飞轮逻辑重构:** 在 `src/mode_decoders.rs` 中，实现真正的 **“抖动容忍门控更新 (Jitter-Tolerant Gated Update)”** 机制，分离抖动控制与倾斜控制。
+2.  **缓冲区管理重构:** 在 `src/stream_decoder.rs` 中，用 **“非破坏性指针 (Non-Destructive Pointer)”** 方案替代“识别后`drain`”的操作，为解码和校正提供一个绝对可靠的数据基础。
+
+---
+
+#### **2. 第一部分：飞轮逻辑重构 (文件: `src/mode_decoders.rs`)**
+
+**2.1. 目的:**
+根治图像的水平抖动（Jitter），并以一种平滑、非破坏性的方式消除长期倾斜（SKEW）。
+
+**2.2. 目标模块:**
+`ModeDecoder` 结构体及其 `process_line` 方法，以及 `Flywheel` 结构体。
+
+**2.3. 详细修改需求:**
+
+**2.3.1. 实现“信任预测”原则，消除抖动**
+*   **目标函数:** `ModeDecoder::process_line`
+*   **修改定位:** `else` 分支，即 `phase_error > jitter_tolerance` 的代码块。
+*   **修改内容:**
+    *   **[必须]** 将 `decoding_start_pos = actual_data_start;` 这一行，**修改为** `decoding_start_pos = predicted_pos;`。
+*   **修改理由:** 这是消除抖动的核心。该修改确保了在信号质量差、同步点测量不可信时，图像的渲染位置 **永远** 信任飞轮平滑的数学预测，从而在物理上消除了因噪声测量导致的逐行跳变。
+
+**2.3.2. 引入“积分器”消除图像倾斜 (SKEW)**
+*   **目标模块:** `Flywheel` 结构体 和 `ModeDecoder::process_line` 方法。
+*   **修改内容:**
+    1.  **[必须]** 在 `Flywheel` 结构体中，增加一个新的字段用于累积相位误差：
+        ```rust
+        // in struct Flywheel
+        pub phase_error_accumulator: f64,
+        ```
+        并在 `Flywheel::new` 或初始化时将其设为 `0.0`。
+    2.  **[必须]** 在 `ModeDecoder::process_line` 中，当成功找到同步脉冲并计算出 `phase_error` 后，无论误差大小，都将其累加到累加器中：
+        ```rust
+        // after calculating phase_error
+        let phase_error_val = actual_data_start as f64 - predicted_pos as f64;
+        if let Some(flywheel) = self.flywheel.as_mut() {
+            flywheel.phase_error_accumulator += phase_error_val;
+        }
+        ```
+    3.  **[必须]** 增加倾斜校正逻辑。在累加误差后，检查是否需要修正飞轮的“速度” (`adaptive_line_duration_samples`)：
+        ```rust
+        if let Some(flywheel) = self.flywheel.as_mut() {
+            let skew_correction_threshold = flywheel.adaptive_line_duration_samples * 0.10; // 阈值：行周期的10%
+            if flywheel.phase_error_accumulator.abs() >= skew_correction_threshold {
+                // 计算修正量 (这是一个简化的PI控制器，gain很小)
+                let correction_amount = flywheel.phase_error_accumulator * 0.005; // 修正系数，可调
+                
+                // 平滑地修正飞轮的速度
+                flywheel.adaptive_line_duration_samples -= correction_amount;
+
+                // 清零累加器，为下一个修正周期做准备
+                flywheel.phase_error_accumulator = 0.0;
+
+                println!("[FLYWHEEL-SKEW] 检测到累积倾斜，已将行周期修正为: {:.2} 样本", flywheel.adaptive_line_duration_samples);
+            }
+        }
+        ```
+*   **修改理由:** 该修改将“位置修正”（导致抖动）和“速度修正”（消除倾斜）彻底分离。通过累积误差并平滑地调整行周期，可以在不影响任何单行平滑度的前提下，优雅地对抗时钟漂移，根治图像倾斜问题。
+
+---
+
+#### **3. 第二部分：缓冲区管理重构 (文件: `src/stream_decoder.rs` 及 `src/mode_decoders.rs`)**
+
+**3.1. 目的:**
+建立一个绝对可靠、未经破坏的时间坐标系。为初始同步提供更精确的依据，并使“全局校正”功能变得强大而可靠。
+
+**3.2. 目标模块:**
+`StreamDecoder` 的状态转换逻辑，以及 `ModeDecoder` 的初始化与数据访问方式。
+
+**3.3. 详细修改需求:**
+
+**3.3.1. Phase 1: 修改 `StreamDecoder` - 实现“非破坏性指针”**
+*   **目标函数:** `transition_to_decoding` (或识别成功后的等效函数)。
+*   **修改内容:**
+    1.  **[必须]** **彻底删除** 在识别成功后调用的 `self.audio_buffer.drain(..start_pos);` 这一行代码。
+    2.  **[建议]** 在 `StreamDecoder` 结构体中，增加字段以保存解码的“指针”信息。这有助于调试和状态管理，但非强制，也可通过函数参数传递。
+        ```rust
+        // in struct StreamDecoder
+        decoding_start_offset: usize, // 用于存储识别出的绝对起始点
+        ```
+    3.  **[必须]** 在识别成功后，不再 `drain`，而是将识别出的绝对起始位置 `absolute_start_pos` 保存到上述字段或一个局部变量中，用于初始化 `ModeDecoder`。
+
+**3.3.2. Phase 2: 适配 `ModeDecoder` - 感知绝对坐标系**
+*   **目标模块:** `ModeDecoder` 及其所有访问音频样本的函数。
+*   **修改内容:**
+    1.  **[必须]** `ModeDecoder` 的所有内部位置状态（如 `flywheel.last_smoothed_position`, `flywheel.last_raw_measured_position`）现在必须存储和处理 **相对于完整 `audio_buffer` 的绝对样本索引**。
+    2.  **[必须]** `ModeDecoder::initialize_flywheel` 的 `initial_sync_position` 参数现在接收的必须是 **绝对位置**。`StreamDecoder` 在调用时，应直接传入识别出的 `absolute_start_pos`。
+    3.  **[必须]** 所有直接访问 `samples` 缓冲区的函数，如 `find_sync_pulse`、`demodulate_to_lum` 等，其接收的 `search_range` 或 `start_sample` 等参数都必须是绝对索引。函数内部可以直接使用 `&samples[absolute_start..absolute_end]` 的方式来安全地访问数据。由于 `StreamDecoder` 总是传递完整的 `audio_buffer`，这个操作是安全的。
+
+**3.3.3. Phase 3: 重构 `run_global_correction` - 实现高质量重绘**
+*   **目标函数:** `StreamDecoder::run_global_correction`
+*   **修改内容:**
+    1.  **[必须]** 此函数不再是简单地触发一个标志。它需要执行完整的、高质量的内存解码流程。
+    2.  **[必须]** 在函数开头，调用一个高置信度的同步算法（如 `UnifiedSstvDecoder::find_sync_point_robust`）在 **完整的、未经`drain`的 `self.audio_buffer`** 上运行，得到一个最精确的 `master_start_pos` 和 `master_precise_duration`。
+    3.  **[必须]** 创建一个 **新的、临时的 `ModeDecoder` 实例** 用于此次校正。
+    4.  **[必须]** 使用上一步得到的 `master_start_pos` 和 `master_precise_duration` 来初始化这个新的 `ModeDecoder`。
+    5.  **[必须]** 调用一个新函数，例如 `new_mode_decoder.decode_entire_buffer_in_memory(&self.audio_buffer)`。该函数内部会循环所有行，调用 `process_line`，并将结果写入其自身的 `image_buffer` 中。
+    6.  **[必须]** 该函数执行完毕后，返回一个包含最终校正图像的 `RgbImage`。
+    7.  **[必须]** `run_global_correction` 接收这个返回的 `RgbImage`，并通过 `StreamStatus::CorrectionComplete` 回调将其发送给客户端。
+
+---
+
+#### **4. 总结与预期影响**
+
+本次重构将使代码实现与优秀的设计思想完全对齐。完成后，我们预期：
+*   **图像抖动（Jitter）将被彻底消除。**
+*   **图像长期倾斜（SKEW）将被平滑修正，不再影响观感。**
+*   **“全局校正”功能将变得极其可靠，其输出质量将媲美甚至超越本地文件解码。**
+
+————————————————————————————
+
+
+### **技术规格文档：自适应双模飞轮 (Adaptive Dual-Mode Flywheel) 实现方案**
+
+#### **1. 概述与目标**
+
+**1.1. 根本问题诊断:**
+经过多次迭代，我们确定问题的根源在于飞轮控制系统采用了 **单一的、固定的参数集**。这套参数无法同时满足“稳定巡航”和“快速失锁恢复”这两种截然不同的工况，导致系统在“保守”和“激进”之间摇摆不定，产生画面扭曲、抖动和恢复缓慢等一系列问题。
+
+**1.2. 核心目标:**
+本次重构的核心目标是，通过为飞轮引入 **状态感知能力**，实现一个 **自适应双模控制系统**。该系统能够根据信号质量动态切换其行为模式，从而在保证图像平滑稳定性的同时，具备快速从严重干扰中恢复的能力。
+
+**1.3. 设计约束与原则:**
+*   **最小化修改:** 所有修改将严格限制在 `src/mode_decoders.rs` 文件中的 `Flywheel` 和 `ModeDecoder` 模块。
+*   **功能兼容性:** 绝不影响或破坏现有的本地文件解码、中途识别等核心功能。`is_streaming_mode` 标志将确保新逻辑仅对流式解码生效。
+*   **保留有效重构:** 本方案将建立在之前所有成功的重构之上，包括“非破坏性缓冲区指针”和“长期记忆速度控制器”。我们不走回头路。
+*   **参数驱动:** 最终的解决方案将是参数化的，便于未来进行微调，而不是对架构进行大改。
+
+---
+
+#### **2. 核心概念：“自适应双模飞轮”**
+
+我们将为飞轮引入一个置信度计数器，使其能够在两种模式间自动切换：
+
+1.  **巡航模式 (Cruise Mode):**
+    *   **触发条件:** 当飞轮连续锁定同步脉冲达到一定次数（例如 `≥ 3` 次）时，进入此模式。
+    *   **行为特征:** **极度保守和稳定**。它会高度信任自己的数学预测，只对测量值进行微小的、平滑的修正。
+    *   **目标:** 滤除微弱噪声，输出如 `RX-SSTV` 般几何精确、无抖动的图像。
+
+2.  **恢复模式 (Recovery Mode):**
+    *   **触发条件:** 飞轮初始化时，或任何一次同步失败（`REJECT`）后，立即进入此模式。
+    *   **行为特征:** **极度激进和灵敏**。它会大幅信任新测量到的同步点，牺牲一两行的平滑度，以最快速度将相位“猛拉”回正确的位置。
+    *   **目标:** 在遭遇强噪声或信号中断后，实现1-3行内的快速重新锁定，根治长时间的画面撕裂和错位。
+
+---
+
+#### **3. 详细修改需求 (文件: `src/mode_decoders.rs`)**
+
+**3.1. 步骤一：增强 `Flywheel` 结构体，赋予其“状态”**
+*   **目标:** `Flywheel` 结构体。
+*   **修改内容:**
+    1.  **[必须]** 增加一个 `confidence_counter` 字段，用于记录连续成功的锁定次数。
+        ```rust
+        // in struct Flywheel
+        /// Tracks consecutive trusted sync pulses to determine confidence.
+        confidence_counter: usize,
+        ```
+
+**3.2. 步骤二：修改 `Flywheel::initialize_flywheel`，初始化新状态**
+*   **目标:** `ModeDecoder::initialize_flywheel` 方法。
+*   **修改内容:**
+    1.  **[必须]** 在创建 `Flywheel` 实例时，将新的 `confidence_counter` 初始化为 `0`。这确保飞轮总是以“恢复模式”启动。
+        ```rust
+        // in initialize_flywheel
+        self.flywheel = Some(Flywheel {
+            // ... existing fields ...
+            confidence_counter: 0,
+        });
+        ```
+
+**3.3. 步骤三：修改 `Flywheel::update` 方法，实现状态切换逻辑**
+*   **目标:** `Flywheel::update` 方法。
+*   **修改内容:**
+    1.  **[必须]** 在方法的开头，根据 `raw_pos_info` 的存在与否来更新置信度计数器。
+        ```rust
+        // at the top of Flywheel::update
+        if raw_pos_info.is_some() {
+            // 成功锁定，增加置信度
+            self.confidence_counter += 1;
+        } else {
+            // 锁定失败，置信度清零，立即进入恢复模式
+            self.confidence_counter = 0;
+            println!("[FLYWHEEL-MODE] 锁定失败，置信度清零 -> 进入恢复模式");
+        }
+        
+        // ... afrer that, the existing update logic for last_smoothed_position and speed ...
+        ```
+
+**3.4. 步骤四：重构 `ModeDecoder::process_line`，应用双模参数**
+*   **目标:** `ModeDecoder::process_line` 方法。
+*   **修改内容:**
+    1.  **[必须]** 在该方法的核心 `else` 分支（即预测-校正逻辑）的开头，根据飞轮的置信度，动态选择当前行要使用的参数集。
+        ```rust
+        // inside process_line, after getting predicted_pos_f64
+        
+        const CRUISE_CONFIDENCE_THRESHOLD: usize = 3;
+        
+        let (correction_factor, jitter_tolerance_factor) = {
+            let flywheel_ref = self.flywheel.as_ref().unwrap(); // We know it exists here
+            if flywheel_ref.confidence_counter >= CRUISE_CONFIDENCE_THRESHOLD {
+                // --- 巡航模式 (Cruise Mode) ---
+                // 非常保守，信任预测，追求平滑
+                println!("[FLYWHEEL-MODE] 置信度 {} >= {} -> 巡航模式", flywheel_ref.confidence_counter, CRUISE_CONFIDENCE_THRESHOLD);
+                (0.10, 0.03) // 小的位置修正因子, 严格的抖动容差
+            } else {
+                // --- 恢复模式 (Recovery Mode) ---
+                // 非常激进，信任测量，追求快速锁定
+                println!("[FLYWHEEL-MODE] 置信度 {} < {} -> 恢复模式", flywheel_ref.confidence_counter, CRUISE_CONFIDENCE_THRESHOLD);
+                (0.75, 0.08) // 大的位置修正因子, 宽松的抖动容差
+            }
+        };
+
+        // 步骤 2: 计算搜索参数...
+        let pulse_duration_samples = ...;
+
+        // 【必须】使用新的因子来计算抖动容差
+        let jitter_tolerance = (adaptive_duration * jitter_tolerance_factor).round() as usize;
+
+        // ... a lot of existing code ...
+
+        // 在 'if phase_error <= jitter_tolerance' 分支中:
+        // 【必须】使用新的 correction_factor
+        let smoothed_pos_f64 = predicted_pos_f64 * (1.0 - correction_factor) + actual_data_start_f64 * correction_factor;
+        ```
+    2.  **[建议]** 为了代码清晰，删除或注释掉旧的、硬编码的 `correction_factor` 和 `search_window` 定义逻辑。新的逻辑更加简洁和明确。
+
+---
+
+#### **4. 总结与预期影响**
+
+此方案通过引入一个简单的置信度计数器，实现了复杂的动态控制行为，完全符合您的所有约束。实施后，我们预期将最终解决长期困扰我们的核心问题：
+*   **图像扭曲和抖动将被根治:** “巡航模式”的保守参数将有效抑制噪声，提供稳定的图像。
+*   **失锁后恢复速度将极大提升:** “恢复模式”的激进参数将确保在遭遇强干扰后，图像能在一到两行内迅速恢复对齐，而不是缓慢地“漂移”回来。
+*   **解码器鲁棒性将达到新高度:** 最终的解码质量将有能力媲美甚至超越如 `RX-SSTV` 等成熟的解码器。

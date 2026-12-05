@@ -1,0 +1,70 @@
+目前解码器引擎的4种模式是：
+
+1，已完美实现的本地文件解码的完整SSTV音频文件解码
+2、已完美实现的本地文件解码的不完整SSTV音频文件解码
+3、基本实现的流式解码的实时解码部分（需要方案一的优化）
+4、需要重构的流式解码的全局校正部分（按照方案三的重构）
+---
+
+### **最终代码修改计划：两步走，根治抖动并重构校正**
+
+**核心原则**：
+
+*   **逻辑隔离**：严格区分并注释四种解码模式的代码路径，杜绝逻辑混淆。
+*   **组件复用**：最大化复用 `find_sync_point_robust` 和 `decode_single_line` 等成熟的底层函数。
+*   **最小化修改**：在不破坏现有文件解码功能的前提下，对流式解码进行精准的手术式修改。
+
+---
+
+### **方案一：优化实时解码 —— 引入带“抖动容忍”机制的自适应飞轮**
+
+**目标**：增强实时解码的稳定性，使其在面对噪声和时钟漂移时，能保持相位基准的稳定，从根本上解决画面抖动问题。
+
+**涉及文件**: `src/mode_decoders.rs`
+
+**修改计划**:
+
+1.  **在 `ModeDecoder::process_line` 函数内部进行修改**：
+    *   **定位关键逻辑**：找到 `match self.find_sync_pulse(...)` 的成功分支，即 `Ok(actual_pulse_start) => { ... }` 代码块。这是所有实时校正逻辑的核心。
+    *   **计算相位误差**：在计算出 `actual_data_start` 后，立刻计算其与飞轮预测值 `predicted_pos` 的绝对差值 `phase_error = (actual_data_start as isize - predicted_pos as isize).abs() as usize;`。
+    *   **定义抖动阈值**：定义一个严格的抖动容忍阈值 `jitter_tolerance`。这个值应该与行长相关，例如 `let jitter_tolerance = (flywheel_ref.adaptive_line_duration_samples * 0.02) as usize;` (行长的2%)。
+    *   **实现“门控”更新逻辑**：
+        *   **`if phase_error <= jitter_tolerance`** (可信同步点):
+            *   **位置校正**: 执行原有的平滑位置校正，计算 `smoothed_pos_calc`。
+            *   **速度校正**: 执行原有的EMA速度校正，更新 `flywheel.adaptive_line_duration_samples`。
+            *   **更新飞轮**: 调用 `flywheel.update_position(smoothed_pos_calc, Some(actual_data_start))`，用平滑后的位置更新飞轮基准，并记录下原始测量值。
+            *   **添加日志**：明确打印日志，如 `[FLYWHEEL-TRUSTED] 相位误差在容差内，执行位置与速度校正。`
+        *   **`else`** (抖动/不可信同步点):
+            *   **忽略抖动**: **不执行任何位置或速度校正**。飞轮的内部状态（`last_smoothed_position` 和 `adaptive_line_duration_samples`）保持不变。
+            *   **仅用于显示**: 解码器将继续使用由抖动的 `actual_data_start` 计算出的（未平滑的）`decoding_start_pos` 来解码**当前行**，这可能会在UI上造成一次可见的“跳动”，但这是我们为保证飞轮长期稳定而接受的代价。
+            *   **清空原始测量**: 调用 `flywheel.update_position(predicted_pos, None)`，用上一次的预测位置来更新飞轮，并明确地将 `last_raw_measured_position` 设为 `None`，以防止这次坏数据影响下一次的速度计算。
+            *   **添加日志**：明确打印日志，如 `[FLYWHEEL-REJECT] 相位误差超出容差，忽略本次测量，保持飞轮预测。`
+    *   **移除 `line_history`**：由于我们将采用方案三进行校正，`ModeDecoder` 不再需要 `line_history` 字段。所有相关的 `push` 操作都可以被移除。
+
+---
+
+### **方案三：重构全局校正 —— 复用文件解码流程实现确定性重绘**
+
+**目标**：废弃有缺陷的流式校正逻辑，创建一个全新的、独立的全局校正函数，该函数复用为解码本地文件而优化的 `find_sync_point_robust` 算法，实现高质量、无飞轮的确定性图像重绘。
+
+**涉及文件**: `src/unified_decoder.rs`
+
+**修改计划**:
+
+1.  **重命名并重构 `decode_known_mode_from_buffer` 为 `run_correction_and_redraw`** (或者保留原名并重构其内部实现)：
+    *   此函数接收 `&mut self` 和 `mode: SstvMode` 作为参数。它的职责是执行**方案三**中描述的完整重绘流程。
+    *   **移除飞轮逻辑**：确保此函数内部**不会**创建或调用 `ModeDecoder` 的飞轮相关功能（如 `initialize_flywheel` 或 `decode_mid_stream`）。
+    *   **步骤一：计算精确模型**
+        *   调用 `self.find_sync_point_robust(...)`，对完整的 `self.samples` 进行一次高精度扫描（例如，`num_scans = 20`），获取最可靠的同步点集合 `inliers`。
+        *   调用 `self.linear_regression_from_inliers(&inliers)`，计算出全局唯一的**斜率 `slope`** 和**截距 `intercept`**。
+        *   **处理负起始点**：检查计算出的 `intercept`。如果小于零，则如您所建议，计算一个新的截距 `new_intercept = intercept + slope`，并将起始行 `start_line` 设为 `1`。
+    *   **步骤二：确定性重绘循环**
+        *   创建一个**全新的** `ModeDecoder` 实例。这个实例只用于访问其底层的、无状态的解码工具函数。将其 `is_streaming_mode` 设为 `false`。
+        *   进入一个 `for line_num in start_line..total_lines` 的循环。
+        *   在循环内部：
+            a.  用线性模型 `corrected_pos = (intercept + slope * line_num as f64).round() as usize` 计算出当前行的**精确位置**。
+            b.  **[关键]** 调用 `mode_decoder.decode_single_line(...)` 来处理位于 `corrected_pos` 的音频数据。此函数内部已经实现了创建**无状态PLL**的逻辑，完美符合我们的要求。
+            c.  调用 `mode_decoder.write_line_to_buffer(...)` 将解码出的行数据写入图像缓冲区。
+    *   **返回值**：函数最终返回包含完整重绘图像的 `Ok((SstvMode, Vec<u8>))`。
+
+---

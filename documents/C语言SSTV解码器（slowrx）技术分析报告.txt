@@ -1,0 +1,301 @@
+# C语言SSTV解码器（slowrx）技术分析报告
+
+## 1. 整体架构分析
+
+### 1.1 核心组件结构
+- **主程序（slowrx.c）**: 多线程架构，主线程处理GUI，Listen线程处理音频解码
+- **模式规格（modespec.c）**: 定义所有SSTV模式的时序参数和VIS码映射
+- **视频解码（video.c）**: 核心解码算法，包含FM解调和图像重建
+- **VIS检测（vis.c）**: 自动模式识别和频率偏移检测
+- **同步处理（sync.c）**: 倾斜校正和采样率调整
+- **通用函数（common.c）**: FFT工具函数和图像处理
+
+### 1.2 数据流架构
+```
+音频输入 → VIS检测 → 模式识别 → 视频解码 → 同步校正 → 图像输出
+    ↓         ↓         ↓         ↓         ↓         ↓
+  PCM缓冲   频率分析   参数设置   FM解调   倾斜检测   PNG保存
+```
+
+## 2. 核心算法实现
+
+### 2.1 VIS码检测算法（vis.c）
+**关键技术点：**
+- **检测窗口**: 450ms滑动窗口，每10ms更新一次
+- **频率分析**: 2048点FFT，20ms Hann窗
+- **模式识别**: 检测1900Hz前导+1200Hz起始位+8位VIS+1200Hz停止位
+- **容差范围**: ±25Hz频率容差
+- **奇偶校验**: 7位数据+1位奇偶校验位验证
+
+**核心代码逻辑：**
+```c
+// VIS模式检测模式
+if ((tone[1*3+i] > tone[0+j] - 25 && tone[1*3+i] < tone[0+j] + 25) &&  // 1900Hz前导
+    (tone[5*3+i] > tone[0+j] - 725 && tone[5*3+i] < tone[0+j] - 675) && // 1200Hz起始位
+    (tone[14*3+i] > tone[0+j] - 725 && tone[14*3+i] < tone[0+j] - 675)) // 1200Hz停止位
+```
+
+### 2.2 FM解调算法（video.c）
+**关键技术点：**
+- **自适应窗口**: 根据SNR动态调整FFT窗口长度（48-1024点）
+- **高斯插值**: 提高频率测量精度
+- **频率范围**: 1500-2300Hz视频频带
+- **采样策略**: 每6个样本进行一次FFT分析
+
+**核心算法：**
+```c
+// 高斯插值求峰值频率
+Freq = MaxBin + (log(Power[MaxBin + 1] / Power[MaxBin - 1])) /
+       (2 * log(pow(Power[MaxBin], 2) / (Power[MaxBin + 1] * Power[MaxBin - 1])));
+Freq = Freq / FFTLen * 44100; // 转换为Hz
+
+// 亮度计算
+StoredLum[SampleNum] = clip((Freq - (1500 + CurrentPic.HedrShift)) / 3.1372549);
+```
+
+### 2.3 像素网格映射算法
+**关键技术点：**
+- **预计算像素时间**: 根据模式规格预先计算每个像素的采样时间点
+- **多通道处理**: 支持1-4通道（黑白、YUV、RGB、GBR）
+- **特殊模式处理**: PD模式每个无线电帧编码两条图像线
+
+**像素时间计算：**
+```c
+PixelGrid[PixelIdx].Time = (int)round(Rate * (y * ModeSpec[Mode].LineTime + 
+                                     ChanStart[Channel] + 
+                                     (1.0 * (x - .5) / ModeSpec[Mode].ImgWidth * ChanLen[Channel]))) + Skip;
+```
+
+### 2.4 同步检测与倾斜校正（sync.c）
+**关键技术点：**
+- **Hough变换**: 线性Hough变换检测同步信号倾斜角度
+- **迭代校正**: 最多3次迭代调整采样率
+- **卷积边缘检测**: 8点卷积滤波器检测同步脉冲下降沿
+
+**倾斜角度计算：**
+```c
+// Hough变换累加器
+d = LineWidth + round(-cx * sin(deg2rad(q/2.0)) + cy * cos(deg2rad(q/2.0)));
+// 采样率调整
+Rate += tan(deg2rad(90 - slantAngle)) / LineWidth * Rate;
+```
+
+## 3. 8种目标SSTV模式技术规格
+
+### 3.1 Martin模式（M1/M2）
+- **M1**: 320×256, GBR编码, 446.446ms行时间, 0.4576ms像素时间
+- **M2**: 320×256, GBR编码, 226.7986ms行时间, 0.2288ms像素时间
+- **同步**: 4.862ms同步脉冲, 0.572ms前沿/分隔时间
+
+### 3.2 Scottie模式（S1/S2/DX）
+- **S1**: 320×256, GBR编码, 428.38ms行时间, 0.4320ms像素时间
+- **S2**: 320×256, GBR编码, 277.692ms行时间, 0.2752ms像素时间
+- **SDX**: 320×256, GBR编码, 1050.3ms行时间, 1.08053ms像素时间
+- **同步**: 9ms同步脉冲, 1.5ms前沿/分隔时间
+
+### 3.3 Robot模式（R36/R72）
+- **R36**: 320×240, YUV编码, 150ms行时间, 0.1375ms像素时间
+- **R72**: 320×240, YUV编码, 300ms行时间, 0.2875ms像素时间
+- **特殊处理**: Y通道双宽度，UV通道交替行
+
+### 3.4 PD模式（PD120）
+- **PD120**: 640×496, YUV编码, 508.48ms行时间, 0.19ms像素时间
+- **特殊架构**: 4通道编码，每个无线电帧包含两条图像线
+
+## 4. 关键技术要点
+
+### 4.1 频率分析技术
+- **FFT长度**: 1024/2048点，根据精度需求选择
+- **窗函数**: Hann窗，多种长度（48-1024点）
+- **频率分辨率**: ~21.5Hz（44.1kHz/2048点）
+- **频率范围**: 500-3300Hz检测范围，1500-2300Hz视频频带
+
+### 4.2 信噪比估算
+- **视频+噪声功率**: 1500-2300Hz频带功率
+- **纯噪声功率**: 400-800Hz + 2700-3400Hz频带功率
+- **SNR计算**: 10*log10(信号功率/噪声功率)，下限-20dB
+
+### 4.3 颜色空间转换
+```c
+// YUV到RGB转换
+p[0] = clip((100 * Y + 140 * U - 17850) / 100.0);      // R
+p[1] = clip((100 * Y - 71 * U - 33 * V + 13260) / 100.0); // G  
+p[2] = clip((100 * Y + 178 * V - 22695) / 100.0);     // B
+```
+
+### 4.4 VIS码映射表
+```c
+// 关键VIS码（我们需要的8种模式）
+VISmap[44] = M1;    // 0x2C
+VISmap[40] = M2;    // 0x28  
+VISmap[60] = S1;    // 0x3C
+VISmap[56] = S2;    // 0x38
+VISmap[76] = SDX;   // 0x4C
+VISmap[8]  = R36;   // 0x08
+VISmap[12] = R72;   // 0x0C
+VISmap[95] = PD120; // 0x5F
+```
+
+## 5. 实现建议
+
+### 5.1 Rust移植要点
+1. **FFT库**: 使用rustfft替代fftw3
+2. **并发模型**: 使用tokio异步运行时替代pthread
+3. **内存管理**: 利用Rust所有权系统避免内存泄漏
+4. **错误处理**: 使用Result<T,E>替代C语言错误码
+
+### 5.2 关键优化点
+1. **采样率适配**: 支持16kHz输入，动态调整FFT参数
+2. **流式处理**: 实现真正的流式解码，避免全量缓存
+3. **精度提升**: 使用f64提高频率分析精度
+4. **模块化设计**: 每个SSTV模式独立解码器实现
+
+### 5.3 核心算法保持
+1. **VIS检测逻辑**: 保持450ms滑动窗口和±25Hz容差
+2. **FM解调算法**: 保持高斯插值和自适应窗口
+3. **同步校正**: 保持Hough变换倾斜检测
+4. **像素映射**: 保持预计算像素网格策略
+
+这个C语言实现为我们的Rust版本提供了完整的参考架构和经过验证的算法实现。
+
+————————————————————————————————————————————————————————————————
+
+# C语言SSTV解码器算法架构分析
+
+## 核心发现：C语言解码器使用**统一通用算法**
+
+通过分析 `video.c` 的 `GetVideo()` 函数，C语言解码器采用的是**统一的通用解码算法**，而不是为每种SSTV模式编写独立的解码器。
+
+## 统一算法的工作原理
+
+### 1. 参数化驱动设计
+所有SSTV模式的差异通过 `ModeSpec[]` 数组中的参数来处理：
+```c
+typedef struct ModeSpec {
+    char   *Name;           // 模式名称
+    double  SyncTime;       // 同步脉冲时间
+    double  PorchTime;      // 前沿时间  
+    double  SeptrTime;      // 分隔时间
+    double  PixelTime;      // 像素时间
+    double  LineTime;       // 行时间
+    gushort ImgWidth;       // 图像宽度
+    gushort NumLines;       // 行数
+    guchar  LineHeight;     // 行高度
+    guchar  ColorEnc;       // 颜色编码(GBR/RGB/YUV/BW)
+} _ModeSpec;
+```
+
+### 2. 通用解码流程
+`GetVideo(guchar Mode, double Rate, int Skip, gboolean Redraw)` 函数：
+
+1. **根据模式计算通道参数**：
+```c
+switch (Mode) {
+    case R36:
+    case R24:
+        // Robot模式的特殊通道布局
+        ChanLen[0] = ModeSpec[Mode].PixelTime * ModeSpec[Mode].ImgWidth * 2;
+        break;
+    case S1: case S2: case SDX:
+        // Scottie模式的通道布局
+        break;
+    case PD50: case PD90: case PD120: // ... PD系列
+        // PD模式4通道布局
+        NumChans = 4;
+        break;
+    default:
+        // Martin等标准3通道模式
+        NumChans = 3;
+        break;
+}
+```
+
+2. **预计算像素网格**：
+```c
+// 为所有像素预先计算采样时间点
+for (y = 0; y < ModeSpec[Mode].NumLines; y++) {
+    for (Channel = 0; Channel < NumChans; Channel++) {
+        for (x = 0; x < ModeSpec[Mode].ImgWidth; x++) {
+            PixelGrid[PixelIdx].Time = (int)round(Rate * (
+                y * ModeSpec[Mode].LineTime + 
+                ChanStart[Channel] + 
+                (1.0 * (x - .5) / ModeSpec[Mode].ImgWidth * ChanLen[Channel])
+            )) + Skip;
+        }
+    }
+}
+```
+
+3. **统一的FM解调循环**：
+```c
+for (SampleNum = 0; SampleNum < Length; SampleNum++) {
+    // 统一的FFT频率分析
+    // 统一的高斯插值
+    // 统一的亮度计算
+    StoredLum[SampleNum] = clip((Freq - (1500 + CurrentPic.HedrShift)) / 3.1372549);
+    
+    // 根据预计算的像素网格填充图像
+    if (SampleNum == PixelGrid[PixelIdx].Time) {
+        Image[x][y][Channel] = StoredLum[SampleNum];
+    }
+}
+```
+
+4. **统一的颜色空间转换**：
+```c
+switch(ModeSpec[Mode].ColorEnc) {
+    case RGB: /* RGB转换 */ break;
+    case GBR: /* GBR转换 */ break; 
+    case YUV: /* YUV转RGB转换 */ break;
+    case BW:  /* 黑白 */ break;
+}
+```
+
+## 关键技术优势
+
+### 1. 高度参数化
+- 所有时序差异通过 `ModeSpec` 参数表驱动
+- 新增SSTV模式只需添加参数，无需修改核心算法
+
+### 2. 特殊情况处理
+虽然是统一算法，但对特殊模式有针对性处理：
+- **Robot模式**: Y通道双宽度，UV通道交替
+- **PD模式**: 4通道编码，每帧包含两行图像
+- **Scottie模式**: 特殊的通道起始时间计算
+
+### 3. 统一的核心算法
+- **FM解调**: 所有模式使用相同的FFT+高斯插值算法
+- **频率分析**: 统一的1500-2300Hz频带分析
+- **SNR估算**: 统一的信噪比计算方法
+
+## 对elfRadio-SSTV-Decoder的启示
+
+### 1. 架构设计建议
+应该采用**统一解码器 + 模式参数表**的设计：
+```rust
+pub struct UnifiedDecoder {
+    mode_spec: &'static ModeSpec,
+    // 统一的解码状态
+}
+
+impl UnifiedDecoder {
+    pub fn decode(&mut self, mode: SstvMode) -> Result<RgbImage> {
+        // 统一的解码算法，通过mode_spec参数化
+    }
+}
+```
+
+### 2. 实现重点
+1. **完善ModeSpec参数表**: 确保8种目标模式的参数准确
+2. **统一FM解调算法**: 实现FFT+高斯插值的频率分析
+3. **像素网格预计算**: 根据模式参数预先计算所有像素时间点
+4. **颜色空间转换**: 实现GBR/RGB/YUV到RGB的转换
+
+### 3. 代码复用性
+- 核心解码逻辑只需实现一次
+- 新增SSTV模式只需添加参数配置
+- 便于维护和测试
+
+## 结论
+
+C语言解码器证明了**统一通用算法**的可行性和优越性。elfRadio-SSTV-Decoder应该继承这种设计思路，实现一个参数化的统一解码器，而不是为每种模式编写独立的解码器代码。

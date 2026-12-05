@@ -1,0 +1,264 @@
+# SSTV模式解码实现参考文档
+
+经过深入分析slowrx-master（C语言）和SSTV Decoder Python两个项目，以下是各SSTV模式的详细解码算法和实现细节：
+
+## 一、核心算法组件
+
+### 1. 频率分析算法
+**文件位置**：`video.c` (C) / `decode.py` (Python)
+
+**高斯插值峰值检测**：
+```c
+// C版本实现
+Freq = MaxBin + (log(Power[MaxBin + 1] / Power[MaxBin - 1])) / 
+       (2 * log(pow(Power[MaxBin], 2) / (Power[MaxBin + 1] * Power[MaxBin - 1])));
+```
+
+**Python版本实现**：
+```python
+def barycentric_peak_interp(bins, x):
+    y1 = bins[x] if x <= 0 else bins[x-1]
+    y3 = bins[x] if x + 1 >= len(bins) else bins[x+1]
+    denom = y3 + bins[x] + y1
+    if denom == 0: return 0
+    return (y3 - y1) / denom + x
+```
+
+### 2. 自适应窗口选择算法
+**文件位置**：`video.c` 第366-375行
+
+**SNR自适应策略**：
+```c
+if      (!Adaptive)  WinIdx = 0;
+else if (SNR >=  20) WinIdx = 0;  // 48 samples
+else if (SNR >=  10) WinIdx = 1;  // 64 samples
+else if (SNR >=   9) WinIdx = 2;  // 96 samples
+else if (SNR >=   3) WinIdx = 3;  // 128 samples
+else if (SNR >=  -5) WinIdx = 4;  // 256 samples
+else if (SNR >= -10) WinIdx = 5;  // 512 samples
+else                 WinIdx = 6;  // 1024 samples
+
+// Scottie DX特殊处理
+if (Mode == SDX && WinIdx < 6) WinIdx++;
+```
+
+## 二、8种重点SSTV模式详细分析
+
+### 1. Martin M1 模式
+**VIS码**: 44 (0x2C)  
+**分辨率**: 320×256  
+**颜色格式**: GBR  
+**扫描时序**: 同步脉冲 → G → 分隔符 → B → 分隔符 → R
+
+**核心参数**（`modespec.c` 第37-48行）：
+```c
+[M1] = {
+    .SyncTime     = 4.862e-3,    // 同步脉冲时间
+    .PorchTime    = 0.572e-3,    // 同步后沿时间
+    .SeptrTime    = 0.572e-3,    // 颜色分隔符时间
+    .PixelTime    = 0.4576e-3,   // 像素时间
+    .LineTime     = 446.446e-3,  // 总行时间
+    .ColorEnc     = GBR          // 颜色编码顺序
+}
+```
+
+**通道起始时间计算**（`video.c` 第119-122行）：
+```c
+ChanStart[0] = ModeSpec[Mode].SyncTime + ModeSpec[Mode].PorchTime;
+ChanStart[1] = ChanStart[0] + ChanLen[0] + ModeSpec[Mode].SeptrTime;
+ChanStart[2] = ChanStart[1] + ChanLen[1] + ModeSpec[Mode].SeptrTime;
+```
+
+### 2. Martin M2 模式
+**VIS码**: 40 (0x28)  
+**分辨率**: 320×256  
+**特点**: 像素时间是M1的一半，传输速度快一倍
+
+**关键差异**：
+```c
+.PixelTime    = 0.2288e-3,   // M1的一半
+.LineTime     = 226.7986e-3, // 相应减少
+```
+
+### 3. Scottie S1 模式
+**VIS码**: 60 (0x3C)  
+**分辨率**: 320×256  
+**颜色格式**: GBR  
+**特殊性**: 同步脉冲在红色通道之前
+
+**通道时序**（`video.c` 第97-101行）：
+```c
+// Scottie特殊的通道安排
+ChanStart[0] = ModeSpec[Mode].SeptrTime;                    // 绿色
+ChanStart[1] = ChanStart[0] + ChanLen[0] + ModeSpec[Mode].SeptrTime; // 蓝色
+ChanStart[2] = ChanStart[1] + ChanLen[1] + ModeSpec[Mode].SyncTime + ModeSpec[Mode].PorchTime; // 红色
+```
+
+**Python版本同步处理**（`decode.py` 第177-182行）：
+```python
+class S1(object):
+    CHAN_SYNC = 2  # 同步在第3个通道（红色）
+    HAS_START_SYNC = True  # 有起始同步脉冲
+```
+
+### 4. Scottie S2 模式
+**VIS码**: 56 (0x38)  
+**特点**: S1的快速版本，像素时间减少
+
+### 5. Scottie DX 模式
+**VIS码**: 76 (0x4C)  
+**特点**: 高质量慢速模式，像素时间最长
+
+**特殊处理**（`video.c` 第375行）：
+```c
+// SDX模式的窗口长度可以加倍
+if (Mode == SDX && WinIdx < 6) WinIdx++;
+```
+
+### 6. Robot 36 模式
+**VIS码**: 8 (0x08)  
+**分辨率**: 320×240  
+**颜色格式**: YUV  
+**特殊性**: 隔行扫描，Y通道全分辨率，UV通道减半
+
+**通道配置**（`video.c` 第87-92行）：
+```c
+case R36:
+    ChanLen[0]   = ModeSpec[Mode].PixelTime * ModeSpec[Mode].ImgWidth * 2; // Y通道加倍
+    ChanLen[1]   = ChanLen[2] = ModeSpec[Mode].PixelTime * ModeSpec[Mode].ImgWidth; // UV正常
+    ChanStart[0] = ModeSpec[Mode].SyncTime + ModeSpec[Mode].PorchTime;
+    ChanStart[1] = ChanStart[0] + ChanLen[0] + ModeSpec[Mode].SeptrTime;
+    ChanStart[2] = ChanStart[1]; // UV通道共享时间
+```
+
+**像素处理逻辑**（`video.c` 第207-214行）：
+```c
+if (Mode == R36 || Mode == R24) {
+    if (Channel == 1) {
+        if (y % 2 == 0)
+            PixelGrid[PixelIdx].Channel = 1; // 偶数行 -> R-Y
+        else
+            PixelGrid[PixelIdx].Channel = 2; // 奇数行 -> B-Y
+    }
+    else
+        PixelGrid[PixelIdx].Channel = 0; // Y通道
+}
+```
+
+**Python版本的隔行处理**（`decode.py` 第292-297行）：
+```python
+if self.mode.HAS_ALT_SCAN:
+    if self.mode.COLOR == spec.COL_FMT.YUV:
+        # R36隔行扫描处理
+        pixel = (image_data[y][0][x],              # Y
+                 image_data[y-(odd_line-1)][1][x], # UV交替
+                 image_data[y-odd_line][1][x])
+```
+
+### 7. Robot 72 模式
+**VIS码**: 12 (0x0C)  
+**分辨率**: 320×240  
+**特点**: R36的3通道版本，包含Y、R-Y、B-Y
+
+### 8. PD 120 模式
+**VIS码**: 95 (0x5F)  
+**分辨率**: 640×496  
+**颜色格式**: YUV  
+**特殊性**: 4通道模式，每帧编码两条扫描线
+
+**4通道处理逻辑**（`video.c` 第103-109行）：
+```c
+case PD120:
+    ChanLen[0] = ChanLen[1] = ChanLen[2] = ChanLen[3] = ModeSpec[Mode].PixelTime * ModeSpec[Mode].ImgWidth;
+    ChanStart[0] = ModeSpec[Mode].SyncTime + ModeSpec[Mode].PorchTime;    // 偶数行Y
+    ChanStart[1] = ChanStart[0] + ChanLen[0] + ModeSpec[Mode].SeptrTime;  // R-Y (两行)
+    ChanStart[2] = ChanStart[1] + ChanLen[1] + ModeSpec[Mode].SeptrTime;  // B-Y (两行)
+    ChanStart[3] = ChanStart[2] + ChanLen[2] + ModeSpec[Mode].SeptrTime;  // 奇数行Y
+```
+
+**PD模式像素网格生成**（`video.c` 第135-165行）：
+```c
+if (NumChans == 4){ // PD模式特殊处理
+    for (y = 0; y < ModeSpec[Mode].NumLines; y += 2){ // 每次处理两行
+        for (Channel = 0; Channel < NumChans; Channel++){
+            for (x = 0; x < ModeSpec[Mode].ImgWidth; x++){
+                // 复杂的像素映射逻辑...
+            }
+        }
+    }
+}
+```
+
+## 三、颜色空间转换算法
+
+### YUV到RGB转换
+**文件位置**：`video.c` 第456-461行
+
+```c
+case YUV:
+    p[0] = clip((100 * Image[tx][y][0] + 140 * Image[tx][y][1] - 17850) / 100.0); // R
+    p[1] = clip((100 * Image[tx][y][0] -  71 * Image[tx][y][1] - 33 * Image[tx][y][2] + 13260) / 100.0); // G
+    p[2] = clip((100 * Image[tx][y][0] + 178 * Image[tx][y][2] - 22695) / 100.0); // B
+```
+
+### GBR重排列
+```c
+case GBR:
+    p[0] = Image[tx][y][2]; // R = B通道
+    p[1] = Image[tx][y][0]; // G = G通道
+    p[2] = Image[tx][y][1]; // B = R通道
+```
+
+## 四、同步脉冲检测算法
+
+### 同步信号功率检测
+**文件位置**：`video.c` 第316-329行
+
+```c
+// 检测同步脉冲的功率比较
+for (i=GetBin(1500+CurrentPic.HedrShift,FFTLen); i<=GetBin(2300+CurrentPic.HedrShift, FFTLen); i++)
+    Praw += power(fft.out[i]);
+
+for (i=SyncTargetBin-1; i<=SyncTargetBin+1; i++)
+    Psync += power(fft.out[i]) * (1- .5*abs(SyncTargetBin-i));
+
+// 同步检测条件
+HasSync[SyncSampleNum] = (Psync > 2*Praw);
+```
+
+### Python版本同步对齐
+**文件位置**：`decode.py` 第122-138行
+
+```python
+def _align_sync(self, align_start, start_of_sync=True):
+    sync_window = round(self.mode.SYNC_PULSE * 1.4 * self._sample_rate)
+    
+    for current_sample in range(align_start, align_stop):
+        section_end = current_sample + sync_window
+        search_section = self._samples[current_sample:section_end]
+        
+        if self._peak_fft_freq(search_section) > 1350:
+            break
+    
+    end_sync = current_sample + (sync_window // 2)
+    
+    if start_of_sync:
+        return end_sync - round(self.mode.SYNC_PULSE * self._sample_rate)
+    else:
+        return end_sync
+```
+
+## 五、第五步修正方案
+
+基于分析结果，第五步**模式规格系统**应优先实现以下8种模式：
+
+1. **Martin M1** (VIS: 44) - 标准质量
+2. **Martin M2** (VIS: 40) - 快速版本  
+3. **Scottie S1** (VIS: 60) - 高质量
+4. **Scottie S2** (VIS: 56) - 标准质量
+5. **Scottie DX** (VIS: 76) - 慢速高质量
+6. **Robot 36** (VIS: 8) - 快速YUV
+7. **Robot 72** (VIS: 12) - 标准YUV
+8. **PD 120** (VIS: 95) - 高分辨率
+
+这8种模式涵盖了3种主要的颜色编码（GBR、YUV、4通道）和不同的扫描策略，是最具代表性和实用性的模式组合。

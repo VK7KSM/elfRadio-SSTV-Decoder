@@ -1,0 +1,354 @@
+---
+
+### **SSTV解码器最终代码清理与重构完整方案**
+
+**目标：** 彻底移除旧的、基于FFT的`FrequencyAnalyzer`组件，将代码库精炼为完全依赖`Pll`和`Goertzel`算法的高性能架构。
+
+#### **第一步：重命名并精简DSP工具文件**
+
+1.  **重命名文件：**
+    将您的 `freq_analyzer.rs` 文件重命名为 `dsp_tools.rs`。
+
+2.  **更新模块声明：**
+    在您的 `lib.rs` 或 `main.rs` 文件中，找到 `mod freq_analyzer;` 这一行，并将其修改为：
+    ```rust
+    mod dsp_tools;
+    ```
+
+3.  **编辑 `dsp_tools.rs` (原 `freq_analyzer.rs`)：**
+    打开这个文件，**删除除了 `Pll` 和 `Goertzel` 之外的所有内容**。精简后的文件内容应该如下所示：
+
+    ```rust
+    // dsp_tools.rs
+
+    //! 包含SSTV解码所需的核心DSP算法，如Goertzel和锁相环（PLL）。
+    
+    use rustfft::{num_complex::Complex}; // Pll可能仍然需要这个
+    use std::f64::consts::PI;
+    
+    /// Goertzel算法检测器，用于高效检测单个频率的能量
+    pub struct Goertzel {
+        cosine: f64,
+        s1: f64,
+        s2: f64,
+        n: usize,
+        count: usize,
+    }
+    
+    impl Goertzel {
+        /// 创建一个新的Goertzel实例
+        pub fn new(sample_rate: f64, target_freq: f64, block_size: usize) -> Self {
+            let k = ((block_size as f64 * target_freq) / sample_rate).round();
+            let omega = (2.0 * std::f64::consts::PI * k) / block_size as f64;
+            Self {
+                cosine: 2.0 * omega.cos(),
+                s1: 0.0,
+                s2: 0.0,
+                n: block_size,
+                count: 0,
+            }
+        }
+    
+        /// 重置检测器状态，以便重用
+        pub fn reset(&mut self) {
+            self.s1 = 0.0;
+            self.s2 = 0.0;
+            self.count = 0;
+        }
+    
+        /// 处理单个音频样本
+        pub fn process_sample(&mut self, sample: f32) {
+            if self.count >= self.n { return; }
+            let s0 = sample as f64 + self.cosine * self.s1 - self.s2;
+            self.s2 = self.s1;
+            self.s1 = s0;
+            self.count += 1;
+        }
+    
+        /// 计算并返回当前块中目标频率的能量（幅度的平方）
+        pub fn get_magnitude_squared(&self) -> f64 {
+            if self.count < self.n { return 0.0; }
+            self.s1 * self.s1 + self.s2 * self.s2 - self.cosine * self.s1 * self.s2
+        }
+    }
+    
+    /// 一个完整的、用于FM解调的二阶自适应锁相环（PLL）
+    pub struct Pll {
+        // State variables
+        phase_error: f64,
+        integrator: f64,
+        vco_phase: f64,
+        pub vco_freq: f64,
+        bandwidth_scale_state: f64,
+        lpf_i: f64,
+        lpf_q: f64,
+    
+        // Parameters
+        center_freq: f64,
+        sample_rate: f64,
+        zeta: f64,
+        omega_n_max: f64,
+    }
+    
+    impl Pll {
+        /// 创建一个新的PLL实例
+        pub fn new(sample_rate: f64, pixel_time_ms: f64) -> Self {
+            let center_freq = 1900.0;
+            let zeta = 0.9;
+            let bandwidth_factor = 0.017; // 经过优化的值
+            
+            let pixel_rate = 1.0 / (pixel_time_ms / 1000.0);
+            let bandwidth = pixel_rate * bandwidth_factor;
+            let omega_n_max = bandwidth * 2.0 * std::f64::consts::PI;
+    
+            println!("[PLL] New instance created (Optimized):");
+            println!("[PLL]   - Sample Rate: {:.1} Hz", sample_rate);
+            println!("[PLL]   - Center Freq: {:.1} Hz", center_freq);
+            println!("[PLL]   - Zeta: {:.3}", zeta);
+            println!("[PLL]   - Max Omega_n: {:.3}", omega_n_max);
+    
+            Self {
+                phase_error: 0.0,
+                integrator: 0.0,
+                vco_phase: 0.0,
+                vco_freq: center_freq,
+                center_freq,
+                sample_rate,
+                zeta,
+                omega_n_max,
+                bandwidth_scale_state: 1.0,
+                lpf_i: 0.0,
+                lpf_q: 0.0,
+            }
+        }
+    
+        /// 重置PLL的内部状态
+        pub fn reset(&mut self) {
+            println!("[PLL] State reset.");
+            self.phase_error = 0.0;
+            self.integrator = 0.0;
+            self.vco_phase = 0.0;
+            self.vco_freq = self.center_freq;
+            self.bandwidth_scale_state = 1.0;
+            self.lpf_i = 0.0;
+            self.lpf_q = 0.0;
+        }
+    
+        /// 处理单个音频样本并返回瞬时频率
+        pub fn process_sample(&mut self, sample: f32) -> f64 {
+            let vco_i = self.vco_phase.cos();
+            let vco_q = -self.vco_phase.sin();
+    
+            let mixed_i = (sample as f64) * vco_i;
+            let mixed_q = (sample as f64) * vco_q;
+    
+            let alpha_lpf = 0.1;
+            self.lpf_i = alpha_lpf * mixed_i + (1.0 - alpha_lpf) * self.lpf_i;
+            self.lpf_q = alpha_lpf * mixed_q + (1.0 - alpha_lpf) * self.lpf_q;
+    
+            self.phase_error = self.lpf_q.atan2(self.lpf_i);
+    
+            let error_abs = self.phase_error.abs();
+            let lock_threshold = 0.4;
+            let min_bw_factor = 0.1;
+    
+            let target_bw_scale_factor = if error_abs > lock_threshold {
+                1.0
+            } else {
+                min_bw_factor + (error_abs / lock_threshold).powf(0.5) * (1.0 - min_bw_factor)
+            };
+    
+            let alpha_bw_smooth = 0.0002;
+            self.bandwidth_scale_state = alpha_bw_smooth * target_bw_scale_factor + (1.0 - alpha_bw_smooth) * self.bandwidth_scale_state;
+    
+            let current_omega_n = self.omega_n_max * self.bandwidth_scale_state;
+            let current_kp = 2.0 * self.zeta * current_omega_n;
+            let current_ki = current_omega_n * current_omega_n;
+    
+            let leaky_factor = 0.9999;
+            let proportional = current_kp * self.phase_error;
+            self.integrator = self.integrator * leaky_factor + (current_ki * self.phase_error / self.sample_rate);
+            
+            self.vco_freq = self.center_freq + proportional + self.integrator;
+    
+            self.vco_phase += 2.0 * std::f64::consts::PI * self.vco_freq / self.sample_rate;
+    
+            if self.vco_phase > std::f64::consts::PI {
+                self.vco_phase -= 2.0 * std::f64::consts::PI;
+            } else if self.vco_phase < -std::f64::consts::PI {
+                self.vco_phase += 2.0 * std::f64::consts::PI;
+            }
+    
+            self.vco_freq
+        }
+    }
+    ```
+
+#### **第二步：更新 `vis_detector.rs`**
+
+这个文件已经在使用`Goertzel`，我们只需要确保它的`use`语句指向新的模块名。
+
+**代码修改建议 (`vis_detector.rs`):**
+```rust
+// 在文件顶部
+// ...
+// 将 use crate::freq_analyzer::Goertzel; 修改为：
+use crate::dsp_tools::Goertzel;
+// ...
+```
+
+#### **第三步：重构 `mode_decoders.rs`**
+
+这是修改的核心，我们将在这里完成`MemoryPool`的迁移和`search_for_leader_tone`的重写。
+
+**完整代码修改 (`mode_decoders.rs`):**
+
+1.  **更新`use`语句：**
+    ```rust
+    // 在文件顶部
+    // ...
+    // 将 use crate::freq_analyzer::{FrequencyAnalyzer, Goertzel, Pll}; 修改为：
+    use crate::dsp_tools::{Goertzel, Pll};
+    // ...
+    ```
+
+2.  **将`MemoryPool`的完整代码粘贴到文件顶部：**
+    ```rust
+    // mode_decoders.rs
+
+    //! SSTV模式解码引擎
+    //! ...
+
+    // --- START: PASTE MemoryPool HERE ---
+    /// 内存池 - 减少频繁分配开销
+    struct MemoryPool {
+        lum_buffers: Vec<Vec<u8>>, // 亮度缓冲区池
+    }
+
+    impl MemoryPool {
+        fn new() -> Self {
+            Self {
+                lum_buffers: Vec::new(),
+            }
+        }
+        
+        /// 获取或创建亮度缓冲区
+        fn get_lum_buffer(&mut self, size: usize) -> Vec<u8> {
+            if let Some(pos) = self.lum_buffers.iter().position(|buf| buf.len() >= size) {
+                let mut buffer = self.lum_buffers.swap_remove(pos);
+                buffer.resize(size, 0);
+                buffer.fill(0);
+                buffer
+            } else {
+                vec![0u8; size]
+            }
+        }
+        
+        /// 归还亮度缓冲区到池中
+        fn return_lum_buffer(&mut self, buffer: Vec<u8>) {
+            if buffer.len() <= 1024 * 1024 {
+                self.lum_buffers.push(buffer);
+            }
+        }
+    }
+    // --- END: PASTE MemoryPool HERE ---
+
+    // ... 后续代码 ...
+    ```
+
+3.  **修改`ModeDecoder`结构体和`new`函数：**
+    ```rust
+    // ModeDecoder struct
+    pub struct ModeDecoder<'a> {
+        // freq_analyzer: FrequencyAnalyzer, // <-- DELETE THIS LINE
+        sample_rate: f64,
+        samples: &'a [f32],
+        spec: ModeSpec,
+        memory_pool: MemoryPool, // <-- ADD THIS LINE
+        
+        // ... a
+    }
+
+    // ModeDecoder::new
+    impl<'a> ModeDecoder<'a> {
+        pub fn new(samples: &'a [f32], sample_rate: f64, mode: SstvMode) -> Self {
+            let spec = mode.get_spec();
+            let width = spec.img_width as usize;
+            let height = spec.num_lines as usize;
+            Self {
+                // freq_analyzer: FrequencyAnalyzer::new(sample_rate), // <-- DELETE THIS LINE
+                sample_rate,
+                samples,
+                spec,
+                memory_pool: MemoryPool::new(), // <-- ADD THIS LINE
+                state: DecoderState::InitialSyncing,
+                flywheel: None,
+                image_buffer: vec![0; width * height * 3],
+                pll: None,
+            }
+        }
+        // ...
+    }
+    ```
+
+4.  **修改`demodulate_to_lum`函数：**
+    ```rust
+    // demodulate_to_lum
+    fn demodulate_to_lum(...) -> Result<Vec<u8>> {
+        // ...
+        let mut stored_lum = self.memory_pool.get_lum_buffer(demod_len); // <-- CHANGE THIS LINE
+        // ...
+        self.memory_pool.return_lum_buffer(stored_lum.clone()); // <-- CHANGE THIS LINE
+        Ok(stored_lum)
+    }
+    ```
+
+5.  **用Goertzel版本完全替换`search_for_leader_tone`函数：**
+    ```rust
+    // search_for_leader_tone
+    fn search_for_leader_tone(&mut self, search_start_sample: usize, spec: &ModeSpec) -> Result<usize> {
+        const LEADER_FREQ: f64 = 1900.0;
+        let step = (self.sample_rate * 0.002).round() as usize;
+        let window_size = (self.sample_rate * 0.010).round() as usize;
+        let search_end = (search_start_sample + (spec.line_time / 1000.0 * self.sample_rate).round() as usize * 10).min(self.samples.len());
+
+        let mut consecutive_detections = 0;
+        let required_detections = 3;
+        
+        let mut goertzel_1900 = Goertzel::new(self.sample_rate, LEADER_FREQ, window_size);
+        // 创建一个用于比较的非目标频率检测器
+        let mut goertzel_noise = Goertzel::new(self.sample_rate, 1500.0, window_size);
+
+        for i in (search_start_sample..search_end).step_by(step) {
+            let window_end = (i + window_size).min(self.samples.len());
+            if window_end <= i { break; }
+            
+            let window_slice = &self.samples[i..window_end];
+            
+            goertzel_1900.reset();
+            goertzel_noise.reset();
+            for &s in window_slice {
+                goertzel_1900.process_sample(s);
+                goertzel_noise.process_sample(s);
+            }
+            let energy_1900 = goertzel_1900.get_magnitude_squared();
+            let energy_noise = goertzel_noise.get_magnitude_squared();
+            
+            // 比较目标频率能量和非目标频率能量，更鲁棒
+            if energy_1900 > energy_noise * 2.0 && energy_1900 > 1e-6 {
+                consecutive_detections += 1;
+                if consecutive_detections >= required_detections {
+                    let leader_end_pos = i + window_size;
+                    println!("[LEADER-TONE] Goertzel在样本 {} 处稳定检测到1900Hz前导音，结束于 {}", i, leader_end_pos);
+                    return Ok(leader_end_pos);
+                }
+            } else {
+                consecutive_detections = 0;
+            }
+        }
+
+        Err(SstvError::DecodingError("在初始区域未找到稳定的1900Hz前导音".into()))
+    }
+    ```
+
+完成以上所有步骤后，您的项目就完成了最终的“瘦身”和重构。`FrequencyAnalyzer`的幽灵将不复存在，整个代码库将完全建立在您精心打造的、高效的`Pll`和`Goertzel`算法之上。

@@ -1,0 +1,553 @@
+# **elfRadio-SSTV-Decoder 流式解码完整实现方案**
+
+## **项目架构概览**
+
+### **新增文件列表**
+```
+src/
+├── stream_decoder.rs      # 实时流解码器核心
+├── api.rs                # 外部用户API接口
+└── (现有文件保持不变)
+
+examples/
+├── multi_format_decode.rs # 扩展本地文件解码功能
+└── web_decoder/           # 网页版解码器
+    ├── src/lib.rs
+    ├── web/index.html
+    ├── web/app.js
+    └── Cargo.toml
+```
+
+---
+
+## **阶段一：实时流解码器核心开发**
+
+### **步骤1.1: 创建流解码器基础结构**
+**文件**: `src/stream_decoder.rs`
+
+**详细工作**:
+1. **定义核心结构体**:
+   ```rust
+   pub struct StreamDecoder {
+       // 音频缓冲管理
+       audio_buffer: Vec<f32>,
+       buffer_capacity: usize,
+       processed_samples: usize,
+       
+       // 解码器状态
+       internal_decoder: Option<UnifiedSstvDecoder>,
+       decoder_state: StreamState,
+       current_mode: Option<SstvMode>,
+       
+       // 回调机制
+       line_callback: Option<Box<dyn FnMut(u32, &[u8])>>,
+       status_callback: Option<Box<dyn FnMut(StreamStatus)>>,
+       progress_callback: Option<Box<dyn FnMut(f32)>>,
+       
+       // 录音功能
+       wav_recorder: Option<WavWriter>,
+       recording_enabled: bool,
+       
+       // 配置参数
+       sample_rate: u32,
+       chunk_size: usize,
+   }
+   ```
+
+2. **定义状态枚举**:
+   ```rust
+   pub enum StreamState {
+       Idle,              // 等待音频输入
+       Listening,         // 检测VIS码和同步信号
+       Synchronizing,     // 校准阶段（前10行）
+       DecodingRealtime,  // 实时逐行解码
+       Completed,         // 解码完成
+       Error(String),     // 错误状态
+   }
+   
+   pub enum StreamStatus {
+       Ready,
+       DetectingSignal,
+       ModeDetected(SstvMode),
+       DecodingProgress { current_line: u32, total_lines: u32 },
+       DecodingComplete,
+       Error(String),
+   }
+   ```
+
+**注意事项**:
+- 使用`Vec<f32>`作为环形缓冲区的简化实现
+- 回调函数必须线程安全（虽然是单线程，但为未来扩展考虑）
+- 状态机设计要支持错误恢复
+
+### **步骤1.2: 实现构造函数和配置方法**
+**函数定义**:
+```rust
+impl StreamDecoder {
+    // 基础构造函数
+    pub fn new(sample_rate: u32) -> Self;
+    
+    // 配置方法（Builder模式）
+    pub fn with_line_callback<F>(mut self, callback: F) -> Self 
+    where F: FnMut(u32, &[u8]) + 'static;
+    
+    pub fn with_status_callback<F>(mut self, callback: F) -> Self 
+    where F: FnMut(StreamStatus) + 'static;
+    
+    pub fn with_progress_callback<F>(mut self, callback: F) -> Self 
+    where F: FnMut(f32) + 'static;
+    
+    pub fn with_recording(mut self, output_path: &Path) -> Result<Self>;
+    
+    pub fn with_buffer_size(mut self, size: usize) -> Self;
+}
+```
+
+**详细工作**:
+1. 初始化所有内部状态为默认值
+2. 验证采样率合法性（6000-48000 Hz）
+3. 设置合理的默认缓冲区大小（建议16384样本）
+4. 录音功能的初始化和文件创建
+
+**注意事项**:
+- 构造函数不能失败，错误处理在后续方法中
+- 回调函数的生命周期管理
+- 录音文件路径的有效性检查
+
+### **步骤1.3: 实现核心音频处理方法**
+**函数定义**:
+```rust
+impl StreamDecoder {
+    // 核心处理方法
+    pub fn process_audio_chunk(&mut self, chunk: &[f32]) -> Result<ProcessResult>;
+    
+    // 状态查询方法
+    pub fn get_current_state(&self) -> &StreamState;
+    pub fn get_current_mode(&self) -> Option<SstvMode>;
+    pub fn get_buffer_usage(&self) -> f32;
+    pub fn is_recording(&self) -> bool;
+    
+    // 控制方法
+    pub fn reset(&mut self);
+    pub fn stop_recording(&mut self) -> Result<()>;
+    pub fn pause(&mut self);
+    pub fn resume(&mut self);
+}
+
+pub struct ProcessResult {
+    pub samples_processed: usize,
+    pub state_changed: bool,
+    pub lines_decoded: Vec<u32>,
+    pub buffer_overflow: bool,
+}
+```
+
+**详细工作**:
+1. **音频缓冲区管理**:
+   - 将新音频块追加到内部缓冲区
+   - 检测缓冲区溢出并处理
+   - 维护已处理样本的索引
+
+2. **状态机驱动逻辑**:
+   - 根据当前状态调用相应的处理函数
+   - 状态转换的条件检查
+   - 错误状态的恢复机制
+
+3. **录音功能集成**:
+   - 同步写入音频数据到WAV文件
+   - 处理录音文件的打开/关闭
+   - 错误处理（磁盘空间、权限等）
+
+**注意事项**:
+- 避免在处理函数中阻塞
+- 内存使用控制，及时清理已处理数据
+- 错误传播机制设计
+
+### **步骤1.4: 实现解码器集成逻辑**
+**函数定义**:
+```rust
+impl StreamDecoder {
+    // 私有方法 - 解码器生命周期管理
+    fn initialize_decoder(&mut self) -> Result<()>;
+    fn process_listening_state(&mut self) -> Result<StateTransition>;
+    fn process_synchronizing_state(&mut self) -> Result<StateTransition>;
+    fn process_realtime_state(&mut self) -> Result<StateTransition>;
+    
+    // 私有方法 - 缓冲区管理
+    fn ensure_buffer_capacity(&mut self, required_samples: usize);
+    fn cleanup_processed_data(&mut self);
+    fn get_available_samples(&self) -> &[f32];
+    
+    // 私有方法 - 回调触发
+    fn trigger_line_callback(&mut self, line_num: u32, rgb_data: &[u8]);
+    fn trigger_status_callback(&mut self, status: StreamStatus);
+    fn trigger_progress_callback(&mut self, progress: f32);
+}
+
+enum StateTransition {
+    Stay,
+    MoveTo(StreamState),
+    Error(String),
+}
+```
+
+**详细工作**:
+1. **解码器初始化**:
+   - 创建`UnifiedSstvDecoder`实例
+   - 传递当前缓冲区的引用或切片
+   - 处理初始化失败的情况
+
+2. **状态处理函数实现**:
+   - `Listening`: 调用VIS检测和同步检测
+   - `Synchronizing`: 等待足够数据进行飞轮校准
+   - `DecodingRealtime`: 逐行解码和回调触发
+
+3. **缓冲区优化**:
+   - 计算最小需要的缓冲区大小
+   - 实现滑动窗口清理机制
+   - 内存碎片控制
+
+**注意事项**:
+- 解码器的生命周期与缓冲区数据的一致性
+- 状态转换的原子性保证
+- 回调函数调用的异常处理
+
+---
+
+## **阶段二：外部API接口设计**
+
+### **步骤2.1: 创建用户友好的API模块**
+**文件**: `src/api.rs`
+
+**详细工作**:
+1. **定义高级API结构**:
+   ```rust
+   // 实时流解码API
+   pub struct SstvStreamApi {
+       decoder: StreamDecoder,
+       config: StreamConfig,
+   }
+   
+   // 本地文件解码API（扩展现有功能）
+   pub struct SstvFileApi;
+   
+   // 配置结构
+   pub struct StreamConfig {
+       pub sample_rate: u32,
+       pub buffer_size: usize,
+       pub enable_recording: bool,
+       pub recording_path: Option<PathBuf>,
+       pub enable_progress_callback: bool,
+       pub enable_quality_warnings: bool,
+   }
+   
+   // 用户回调类型定义
+   pub type UserLineCallback = Box<dyn FnMut(u32, &[u8])>;
+   pub type UserStatusCallback = Box<dyn FnMut(String)>;
+   pub type UserProgressCallback = Box<dyn FnMut(f32)>;
+   ```
+
+2. **实现Builder模式配置**:
+   ```rust
+   impl SstvStreamApi {
+       pub fn new() -> StreamConfigBuilder;
+       pub fn start(&mut self) -> Result<()>;
+       pub fn process_audio(&mut self, data: &[f32]) -> Result<()>;
+       pub fn stop(&mut self) -> Result<()>;
+       pub fn get_status(&self) -> String;
+   }
+   
+   pub struct StreamConfigBuilder {
+       config: StreamConfig,
+   }
+   
+   impl StreamConfigBuilder {
+       pub fn sample_rate(mut self, rate: u32) -> Self;
+       pub fn buffer_size(mut self, size: usize) -> Self;
+       pub fn enable_recording<P: AsRef<Path>>(mut self, path: P) -> Self;
+       pub fn on_line_decoded<F>(mut self, callback: F) -> Self where F: FnMut(u32, &[u8]) + 'static;
+       pub fn on_status_change<F>(mut self, callback: F) -> Self where F: FnMut(String) + 'static;
+       pub fn build(self) -> Result<SstvStreamApi>;
+   }
+   ```
+
+**注意事项**:
+- API简洁性与功能完整性的平衡
+- 错误信息的用户友好性
+- 默认配置的合理性
+
+### **步骤2.2: 实现文件解码API扩展**
+**函数定义**:
+```rust
+impl SstvFileApi {
+    // 基础解码方法
+    pub fn decode_file<P: AsRef<Path>>(path: P) -> Result<FileDecodeResult>;
+    
+    // 带格式检查的解码
+    pub fn decode_with_quality_check<P: AsRef<Path>>(path: P) -> Result<FileDecodeResult>;
+    
+    // 批量解码
+    pub fn decode_batch<P: AsRef<Path>>(paths: Vec<P>) -> Result<BatchDecodeResult>;
+    
+    // 带转换的解码（可选功能）
+    pub fn decode_with_conversion<P1, P2>(input: P1, output: P2) -> Result<FileDecodeResult>
+    where P1: AsRef<Path>, P2: AsRef<Path>;
+}
+
+pub struct FileDecodeResult {
+    pub mode: SstvMode,
+    pub image_data: Vec<u8>,
+    pub audio_quality: AudioQuality,
+    pub decode_time_ms: u64,
+    pub warnings: Vec<String>,
+}
+
+pub struct BatchDecodeResult {
+    pub successful: Vec<(PathBuf, FileDecodeResult)>,
+    pub failed: Vec<(PathBuf, String)>,
+    pub total_time_ms: u64,
+}
+
+pub enum AudioQuality {
+    Optimal,      // 16kHz + 16bit
+    Acceptable,   // 其他采样率 + 16bit
+    Poor,         // 其他格式
+}
+```
+
+**详细工作**:
+1. **音频质量检测**:
+   - 读取WAV文件头信息
+   - 分析采样率、位深度、声道数
+   - 生成质量报告和优化建议
+
+2. **批量处理逻辑**:
+   - 并行文件处理（可选）
+   - 进度报告机制
+   - 错误收集和汇总
+
+3. **与现有代码集成**:
+   - 复用`UnifiedSstvDecoder`的解码逻辑
+   - 保持向后兼容性
+   - 统一错误处理
+
+**注意事项**:
+- 大文件处理的内存控制
+- 并发处理的线程安全
+- 用户体验的一致性
+
+---
+
+## **阶段三：示例程序扩展**
+
+### **步骤3.1: 扩展本地文件解码示例**
+**文件**: `examples/multi_format_decode.rs`
+
+**详细工作**:
+1. **命令行参数扩展**:
+   ```rust
+   #[derive(clap::Parser)]
+   struct Args {
+       #[arg(value_name = "FILE")]
+       input_files: Vec<PathBuf>,
+       
+       #[arg(long)]
+       batch_mode: bool,
+       
+       #[arg(long)]
+       quality_check: bool,
+       
+       #[arg(long)]
+       auto_convert: bool,
+       
+       #[arg(long, value_name = "DIR")]
+       output_dir: Option<PathBuf>,
+       
+       #[arg(long)]
+       detailed_report: bool,
+   }
+   ```
+
+2. **功能函数实现**:
+   ```rust
+   fn handle_single_file(file: &Path, args: &Args) -> Result<()>;
+   fn handle_batch_files(files: &[PathBuf], args: &Args) -> Result<()>;
+   fn generate_quality_report(result: &FileDecodeResult) -> String;
+   fn handle_auto_conversion(file: &Path, args: &Args) -> Result<()>;
+   ```
+
+3. **报告系统**:
+   - 详细的解码统计信息
+   - 音频质量分析结果
+   - 批量处理汇总报告
+   - 性能基准数据
+
+**注意事项**:
+- 保持现有功能不变
+- 向后兼容的参数处理
+- 清晰的错误提示
+
+
+
+**注意事项**:
+- WASM编译配置的正确性
+- 跨浏览器兼容性考虑
+- 音频权限处理
+- 用户体验优化
+
+---
+
+## **阶段四：集成和优化**
+
+### **步骤4.1: 模块集成和测试**
+**详细工作**:
+1. **在`lib.rs`中添加模块导出**:
+   ```rust
+   pub mod stream_decoder;
+   pub mod api;
+   
+   // 重新导出用户API
+   pub use api::{SstvStreamApi, SstvFileApi, StreamConfig};
+   ```
+
+2. **集成测试**:
+   - 流解码器的功能测试
+   - API接口的一致性测试
+   - 内存泄漏检测
+   - 性能基准测试
+
+3. **错误处理统一**:
+   - 统一的错误类型定义
+   - 错误信息的本地化
+   - 用户友好的错误提示
+
+### **步骤4.2: 音频格式转换功能（可选）**
+**详细工作**:
+1. **集成symphonia库**:
+   ```toml
+   # Cargo.toml
+   [dependencies]
+   symphonia = { version = "0.5.4", features = ["mp3", "flac", "ogg"] }
+   ```
+
+2. **转换器实现**:
+   ```rust
+   pub struct AudioConverter;
+   
+   impl AudioConverter {
+       pub fn convert_to_wav<P1, P2>(input: P1, output: P2) -> Result<()>
+       where P1: AsRef<Path>, P2: AsRef<Path>;
+       
+       pub fn detect_format<P: AsRef<Path>>(path: P) -> Result<AudioFormat>;
+       
+       pub fn get_supported_formats() -> Vec<&'static str>;
+   }
+   ```
+
+3. **集成到API**:
+   - 自动格式检测
+   - 透明的格式转换
+   - 转换进度报告
+
+**注意事项**:
+- 转换质量控制
+- 临时文件管理
+- 错误处理完整性
+
+---
+
+## **关键技术要点**
+
+### **内存管理策略**
+- 使用滑动窗口缓冲区，及时清理已处理数据
+- 预分配固定大小的缓冲区避免频繁分配
+- 回调函数中避免大对象复制
+
+### **错误处理原则**
+- 非致命错误不中断解码流程
+- 提供详细的错误上下文信息
+- 支持错误恢复和状态重置
+
+### **性能优化要点**
+- 减少不必要的数据复制
+- 批量处理音频块
+- 复用现有解码器实例
+
+### **用户体验考虑**
+- 清晰的状态反馈
+- 合理的默认配置
+- 详细的文档和示例
+
+————————————————————————————
+
+## 简化开发方案：elfRadio SSTV解码器 - 网页演示版
+
+### 第一步：创建简单的后端服务器
+**目标：** 一个文件搞定所有后端功能
+- 在项目根目录创建 `server.rs`
+- 使用 `warp` 创建HTTP服务器（比axum更简单）
+- 3个端点：
+  - `POST /decode` - 文件上传解码
+  - `WebSocket /stream` - 录音流式解码  
+  - `GET /recording.wav` - 返回最后一次录音的WAV文件
+- 直接调用现有的 `SstvFileApi` 和 `SstvStreamApi`
+- 录音数据就用一个全局变量存储，新录音覆盖旧的
+
+### 第二步：重写前端
+**目标：** 删除所有WASM代码，用纯JavaScript实现
+- **删除文件：**
+  - `examples/web_decoder/src/lib.rs`
+  - `examples/web_decoder/Cargo.toml`
+  - `examples/web_decoder/build.sh`
+  - `examples/web_decoder/web/app.js`
+- **重写文件：**
+  - `examples/web_decoder/web/index.html` - 添加音频播放器
+  - `examples/web_decoder/web/app.js` - 重写为纯JS版本
+  - `examples/web_decoder/web/styles.css` - 简单调整样式
+
+### 第三步：实现核心功能
+**目标：** 最少代码实现所有功能
+- **文件解码：** `fetch()` 上传文件 → 显示解码图片
+- **录音解码：** `WebSocket` 发送音频 → 实时显示逐行解码
+- **音频播放：** 录音完成后设置 `<audio src="/recording.wav">`
+- **下载功能：** 直接链接到 `/recording.wav`
+
+## 具体实现计划
+
+### 后端 (`server.rs`) - 约100行代码
+```
+- 文件上传处理 → SstvFileApi::decode_file()
+- WebSocket音频流 → SstvStreamApi 
+- 录音数据暂存 → 生成WAV文件
+- 静态文件服务 → 提供前端页面
+```
+
+### 前端 (`app.js`) - 约200行代码
+```
+- 文件选择 → FormData上传 → 显示结果
+- 录音开始 → WebSocket连接 → 实时Canvas更新
+- 录音结束 → 启用音频播放器 → 下载按钮
+```
+
+### HTML修改 - 添加10行代码
+```html
+<!-- 在Canvas下方添加 -->
+<div class="audio-player">
+    <audio controls id="audioPlayer" style="width: 100%"></audio>
+    <a id="downloadBtn" download="recording.wav" style="display:none">下载录音</a>
+</div>
+```
+
+## 开发工作量评估
+- **后端：** 1个文件，100行代码
+- **前端：** 重写1个JS文件，200行代码
+- **HTML：** 添加音频播放器，10行代码
+- **总计：** 约300行代码，半天完成
+
+## 最终效果
+1. ✅ 界面保持不变
+2. ✅ 文件上传解码（复用multi_format_decode.rs逻辑）
+3. ✅ 录音实时解码（复用SstvStreamApi逻辑）
+4. ✅ 录音播放和下载
+5. ✅ 无WASM依赖问题
+6. ✅ 代码简单易维护

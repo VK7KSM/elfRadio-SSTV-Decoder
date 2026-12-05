@@ -1,0 +1,28 @@
+{
+  "name": "sstv-web-decoder",
+  "version": "0.1.0",
+  "description": "SSTV解码器网页版",
+  "scripts": {
+    "build": "npm run build:wasm && npm run copy-files",
+    "build:wasm": "wasm-pack build --target web --out-dir pkg --out-name sstv_web_decoder",
+    "copy-files": "npm run copy:pkg",
+    "copy:pkg": "node -e \"require('fs-extra').copySync('./pkg', './web/pkg')\"",
+    "serve": "cd web && python serve.py",
+    "serve:http": "cd web && python -m http.server 8000",
+    "dev": "npm run build && npm run serve:http",
+    "clean": "rimraf pkg web/pkg",
+    "install-deps": "npm install",
+    "check-deps": "node scripts/check-deps.js"
+  },
+  "keywords": ["sstv", "webassembly", "rust", "audio", "decoder"],
+  "author": "elfRadio VK7KSM",
+  "license": "MIT",
+  "devDependencies": {
+    "fs-extra": "^11.1.1",
+    "rimraf": "^5.0.5"
+  },
+  "engines": {
+    "node": ">=14.0.0",
+    "npm": ">=6.0.0"
+  }
+} 

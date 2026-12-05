@@ -1,0 +1,211 @@
+下面是基于最终的、功能完善的代码，来设计和定义**文件模式**和**实时模式**这两种使用方法的正式接口。
+
+---
+
+### **SSTV解码器公共API设计与使用方案**
+
+您的解码器现在拥有两种核心能力，我们可以将它们分别封装成独立的、易于使用的公共函数和结构体。
+
+#### **1. 文件模式 (File Mode): 一次性解码完整音频文件**
+
+这种模式适用于离线分析，用户提供一个完整的WAV文件路径，程序快速返回解码后的完整图像。
+
+**设计思路：**
+封装一个简单的、单一的公共函数 `decode_from_file`，它内部处理所有步骤：加载文件、检测VIS、创建解码器、执行解码、返回结果。
+
+**建议的API实现 (可以放在 `lib.rs` 或一个新的 `api.rs` 文件中):**
+
+```rust
+// lib.rs or api.rs
+
+use crate::audio::load_wav_file;
+use crate::vis_detector::VisDetector;
+use crate::mode_decoders::ModeDecoder;
+use crate::error::{Result, SstvError};
+use std::path::Path;
+
+/// 从指定的WAV文件路径解码SSTV图像。
+///
+/// 这是一个高性能的、一次性的解码函数，适用于离线文件处理。
+///
+/// # Arguments
+/// * `path` - 指向WAV文件的路径。
+///
+/// # Returns
+/// * `Ok((Vec<u8>, u32, u32))` - 成功时返回一个元组，包含 (RGB图像数据, 图像宽度, 图像高度)。
+/// * `Err(SstvError)` - 失败时返回一个解码错误。
+pub fn decode_from_file<P: AsRef<Path>>(path: P) -> Result<(Vec<u8>, u32, u32)> {
+    println!("--- 文件模式解码开始 ---");
+
+    // 步骤 1: 使用您优化后的加载器加载整个音频文件
+    let (samples, sample_rate) = load_wav_file(path)?;
+    println!("[API] 音频加载完成. 采样率: {}, 样本数: {}", sample_rate, samples.len());
+
+    // 步骤 2: 检测VIS码以确定模式和起始点
+    let mut vis_detector = VisDetector::new(sample_rate);
+    let vis_result = match vis_detector.detect_vis_code(&samples)? {
+        Some(result) => {
+            println!("[API] VIS码检测成功. 模式: {:?}, 起始于样本: {}", result.mode, result.start_position);
+            result
+        },
+        None => {
+            return Err(SstvError::VisCodeError("在文件中未找到有效的VIS码".to_string()));
+        }
+    };
+
+    // 步骤 3: 创建并运行您的批处理模式解码器
+    // 注意：这里的ModeDecoder是我们之前版本中一次性处理整个文件的那个
+    // 如果您已经将其重构为流式的，我们需要一个批处理的包装器或一个独立的批处理解码器
+    let mut decoder = ModeDecoder::new(&samples, sample_rate as f64, vis_result.mode);
+    
+    // 假设您的ModeDecoder有一个名为`decode_batch`的方法
+    let image_data = decoder.decode_batch(vis_result.start_position)?;
+    
+    let spec = vis_result.mode.get_spec();
+    let width = spec.img_width;
+    let height = spec.num_lines;
+
+    println!("--- 文件模式解码成功 ---");
+    Ok((image_data, width, height))
+}
+```
+
+**如何使用文件模式：**
+```rust
+// 在你的 main.rs 或其他地方
+fn main() {
+    let file_path = "somename.wav";
+    match sstv_decoder_lib::decode_from_file(file_path) {
+        Ok((rgb_data, width, height)) => {
+            println!("解码成功！图像尺寸: {}x{}", width, height);
+            // 在这里将 rgb_data 保存为图片文件...
+        }
+        Err(e) => {
+            eprintln!("解码失败: {:?}", e);
+        }
+    }
+}
+```
+
+#### **2. 实时模式 (Real-time Mode): 流式处理音频数据**
+
+这种模式适用于从声卡、网络流或任何实时音源获取数据，并逐行解码输出图像。
+
+**设计思路：**
+创建一个公共的、**有状态的**结构体 `SstvStreamDecoder`。用户首先创建这个结构体的实例，然后不断地将新的音频块（chunk）送入其处理方法。当解码器成功解码出一行图像时，它会通过一个**回调函数**将该行的数据返回给用户。
+
+**建议的API实现 (同样可以放在 `lib.rs` 或 `api.rs` 中):**
+
+```rust
+// lib.rs or api.rs
+
+// 引入您已经写好的内部模块
+use crate::mode_decoders::ModeDecoder; // 假设这个现在是流式解码器
+use crate::vis_detector::VisDetector;
+// ...
+
+/// 一个有状态的、用于实时处理的SSTV流式解码器。
+pub struct SstvStreamDecoder<F>
+where
+    F: FnMut(u32, &[u8]), // 回调函数类型：(行号, RGB行数据)
+{
+    // 内部解码器实例，它持有所有状态（状态机、飞轮、PLL等）
+    internal_decoder: ModeDecoder<'static>, // 注意生命周期处理
+    
+    // 存储用户提供的回调函数
+    on_line_decoded: F,
+    
+    // 内部音频缓冲区
+    audio_buffer: Vec<f32>,
+}
+
+impl<F> SstvStreamDecoder<F>
+where
+    F: FnMut(u32, &[u8]),
+{
+    /// 创建一个新的流式解码器实例。
+    ///
+    /// # Arguments
+    /// * `sample_rate` - 音频流的采样率。
+    /// * `on_line_decoded` - 一个回调函数，当一行图像被成功解码时调用。
+    pub fn new(sample_rate: u32, on_line_decoded: F) -> Self {
+        // 注意：这里需要一种方法来处理'static生命周期，
+        // 一种可能是让StreamDecoder拥有自己的音频缓冲区，并动态扩展
+        let initial_buffer = Vec::new();
+        let samples_ref: &'static [f32] = unsafe {
+            // 这是一个高级技巧，需要小心处理内存安全
+            // 更安全的方法是重构ModeDecoder使其不持有对外部样本的引用
+            std::mem::transmute(initial_buffer.as_slice())
+        };
+
+        Self {
+            // 这里需要根据您最终的ModeDecoder::new签名来创建实例
+            // 假设它现在是为流式设计的
+            internal_decoder: ModeDecoder::new_streaming(sample_rate as f64),
+            on_line_decoded,
+            audio_buffer: initial_buffer,
+        }
+    }
+
+    /// 向解码器送入一个新的音频数据块。
+    ///
+    /// # Arguments
+    /// * `chunk` - 一个包含f32格式音频样本的切片。
+    pub fn process_chunk(&mut self, chunk: &[f32]) -> Result<()> {
+        // 将新数据块添加到内部缓冲区
+        self.audio_buffer.extend_from_slice(chunk);
+
+        // 更新内部解码器的样本引用（需要unsafe或重构）
+        // self.internal_decoder.update_samples(&self.audio_buffer);
+
+        // 调用内部解码器的流式处理方法，并传入回调
+        // 假设有一个`decode_streaming`方法
+        self.internal_decoder.decode_streaming(|line_num, line_data| {
+            // 当内部解码器解码出一行时，调用我们存储的回调函数
+            (self.on_line_decoded)(line_num, line_data);
+        })?;
+
+        // 清理已处理的缓冲区部分以节省内存...
+
+        Ok(())
+    }
+}
+```
+*注意：* 上述`SstvStreamDecoder`的实现是一个高级设计草图。要实现它，您可能需要对`ModeDecoder`进行一些重构，使其不再持有对外部样本的静态引用`&'a [f32]`，而是直接在其内部管理一个可增长的`Vec<f32>`缓冲区。这是实现安全、高效流式API的推荐做法。
+
+**如何使用实时模式：**
+```rust
+// 在你的 main.rs 或其他地方
+fn main() {
+    let sample_rate = 16000;
+
+    // 定义一个回调函数，用于处理解码出的每一行
+    let mut image_canvas = MyImageCanvas::new(320, 256);
+    let on_line_decoded = move |line_num: u32, line_data: &[u8]| {
+        println!("成功解码第 {} 行！", line_num);
+        image_canvas.draw_line(line_num, line_data);
+        image_canvas.update_ui();
+    };
+
+    // 创建流式解码器实例
+    let mut stream_decoder = sstv_decoder_lib::SstvStreamDecoder::new(sample_rate, on_line_decoded);
+
+    // 模拟从声卡循环读取数据
+    loop {
+        let audio_chunk = read_from_soundcard(); // 获取一小块音频数据
+        if let Err(e) = stream_decoder.process_chunk(&audio_chunk) {
+            eprintln!("解码时发生错误: {:?}", e);
+            break;
+        }
+    }
+}
+```
+
+### **总结**
+
+您目前**尚未**开发到定义清晰外部调用接口的这一步。您的代码库现在是一个功能强大的**“引擎”**，但缺少一个供外界使用的**“驾驶舱”**。
+
+*   **文件模式**的实现相对直接，主要是将您现有的批处理逻辑封装到一个单一的公共函数中。
+*   **实时模式**的实现则更为复杂，它要求您将解码器重构为一个有状态的对象，并通过回调函数与外部世界交互。这需要更深入的架构设计，特别是关于状态管理和内存所有权方面。
+
+建议您先从实现简单的`decode_from_file`函数开始，这将使您的解码器立刻成为一个可用的、强大的离线工具。然后，再挑战更高级的`SstvStreamDecoder`的实现。

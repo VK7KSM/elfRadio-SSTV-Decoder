@@ -1,0 +1,403 @@
+中途解码模式的概念性重构方案
+
+
+为了实现一个通用且鲁棒的中途解码模式，我们将采用“假设-验证”的策略，并将其核心逻辑封装在一个可重用的函数中。这个函数将成为 UnifiedSstvDecoder 的一个私有方法，供文件解码和实时流解码共同调用。
+
+核心理念：
+
+不再尝试从信号中“测量”一个周期，而是遍历所有已知且支持解码的SSTV模式。对于每一种模式，我们假设信号就是它，然后利用该模式的精确时序参数（行长、同步脉冲长度）去验证音频数据中是否存在符合这些参数的周期性同步脉冲序列。find_sync_point_robust 函数的 RANSAC 算法非常适合这个验证过程。
+
+重构目标：
+
+单一职责：UnifiedSstvDecoder 负责模式识别和初始飞轮参数的确定。
+通用性：核心识别逻辑不区分文件或实时流。
+鲁棒性：通过迭代验证和 RANSAC 算法应对不完整和噪声信号。
+可配置性：支持模式尝试顺序的优先级。
+
+模式尝试顺序的优化：我们可以提前预设尝试匹配SSTV模式的默认顺序。这是基于现实生活中大家常用的SSTV模式设定，可以提高解码效率和用户体验的有效手段。
+
+实现思路：
+
+在 SstvMode 枚举中，可以创建一个新的辅助函数，例如 get_prioritized_decodable_modes()，它返回一个 Vec<SstvMode>，其中模式按照指定的优先级顺序（PD120、Robot36/72、Martin M1，已经其他支持解码的SSTV模式、剩余不支持解码但支持识别的其它SSTV模式）进行排序。
+
+伪代码示例 (SstvMode 内部):
+
+rust
+impl SstvMode {
+    /// 获取按流行度（或指定优先级）排序的支持解码的SSTV模式列表
+    pub fn get_prioritized_decodable_modes() -> Vec<SstvMode> {
+        let mut modes = Vec::new();
+        // 1. PD120 (最流行)
+        modes.push(SstvMode::Pd120);
+        // 2. Robot36 / Robot72
+        modes.push(SstvMode::Robot36);
+        modes.push(SstvMode::Robot72);
+        // 3. Martin M1
+        modes.push(SstvMode::MartinM1);
+        // 4. 其他支持解码的模式，可以按字母顺序或任意顺序添加
+        //    确保这些模式也在 all_modes() 中
+        modes.push(SstvMode::MartinM2);
+        modes.push(SstvMode::ScottieS1);
+        modes.push(SstvMode::ScottieS2);
+        modes.push(SstvMode::ScottieDx);
+
+        // 确保列表中只包含实际支持解码的模式，并移除重复项（如果手动添加时有重复）
+        let all_decodable = SstvMode::all_modes();
+        modes.retain(|m| all_decodable.contains(m));
+        modes.dedup(); // 移除重复项
+
+        // 如果有all_decodable中但未在优先级列表中明确指定的模式，可以追加到末尾
+        for mode in all_decodable {
+            if !modes.contains(&mode) {
+                modes.push(mode);
+            }
+        }
+        modes
+    }
+}
+
+
+
+I. UnifiedSstvDecoder 内部核心逻辑
+我们将创建一个新的私有方法，它负责执行迭代模式验证，并返回识别到的模式以及用于初始化飞轮的精确参数。
+
+函数名称: UnifiedSstvDecoder::_identify_mode_and_initial_sync_params
+
+伪代码:
+
+rust
+impl UnifiedSstvDecoder {
+    /// 内部辅助函数：执行迭代模式验证，识别SSTV模式并确定初始飞轮参数
+    ///
+    /// # 返回
+    /// Ok((SstvMode, initial_sync_position, precise_line_duration)) 如果成功识别
+    /// Err(SstvError) 如果所有尝试都失败
+    fn _identify_mode_and_initial_sync_params(&mut self) -> Result<(SstvMode, usize, f64)> {
+        log_info!("MID-STREAM-CORE", "启动迭代模式验证核心逻辑...");
+
+        // 1. 获取按优先级排序的支持解码的模式列表
+        //    这将按照您指定的 PD120, Robot36/72, Martin M1 等顺序进行尝试
+        let prioritized_modes = SstvMode::get_prioritized_decodable_modes();
+
+        for mode in prioritized_modes {
+            log_info!("MID-STREAM-CORE", "尝试验证模式: {:?}", mode);
+            let spec = mode.get_spec();
+            let theoretical_line_duration_samples = (spec.line_time / 1000.0 * self.sample_rate).round() as usize;
+            let pulse_duration_samples = (spec.sync_time / 1000.0 * self.sample_rate).round() as usize;
+
+            // 2. 调用 `find_sync_point_robust` 进行验证
+            //    - `search_start_sample`: 从音频开头（0）开始搜索，因为没有VIS码作为参考。
+            //      对于实时流，这意味着在当前缓冲区中从头开始搜索。
+            //    - `num_scans`: 扫描的行数，用于RANSAC算法收集足够多的同步点。
+            //      例如，15行通常足以建立可靠的线性关系。
+            //    - `minimum_sync_point_filter`: 在中途识别时通常为 `None`，因为没有前导音作为过滤条件。
+            match self.find_sync_point_robust(
+                0, // 从音频数据的起始位置开始搜索
+                15, // 扫描15行以进行鲁棒同步
+                theoretical_line_duration_samples,
+                pulse_duration_samples,
+                None // 没有VIS码作为过滤条件
+            ) {
+                Ok((precise_duration, theoretical_line_0_data_start)) => {
+                    log_info!("MID-STREAM-CORE", "模式 {:?} 验证成功. 精确行长: {:.2} 样本, 理论第0行数据起点: {} 样本",
+                             mode, precise_duration, theoretical_line_0_data_start);
+
+                    // 成功识别模式并确定了初始飞轮参数
+                    return Ok((mode, theoretical_line_0_data_start, precise_duration));
+                },
+                Err(e) => {
+                    // 如果当前模式验证失败，记录调试信息并尝试下一个模式
+                    log_debug!("MID-STREAM-CORE", "模式 {:?} 验证失败: {:?}. 继续尝试下一个模式...", mode, e);
+                }
+            }
+        }
+
+        // 如果遍历完所有模式都未能识别，则返回错误
+        log_error!("MID-STREAM-CORE", "所有模式验证均失败，无法识别SSTV信号。");
+        Err(SstvError::DecodingError("无法识别SSTV模式或解码失败".to_string()))
+    }
+}
+
+
+II. UnifiedSstvDecoder::decode_auto 的修改
+decode_auto 将成为文件解码的主要入口，它会优先尝试 VIS 码检测，如果失败，则回退到新的迭代模式验证逻辑。
+
+函数名称: UnifiedSstvDecoder::decode_auto
+
+伪代码:
+
+rust
+impl UnifiedSstvDecoder {
+    pub fn decode_auto(&mut self) -> Result<(SstvMode, Vec<u8>)> {
+        log_info!("HUB", "状态: Listening. 开始搜集情报...");
+
+        // 1. 尝试进行VIS码检测
+        let vis_events_result = self.vis_detector.detect_all_vis_events(self.samples);
+
+        if let Ok(vis_events) = vis_events_result {
+            if let Some(best_vis_event) = vis_events.into_iter().next() {
+                match best_vis_event {
+                    SignalEvent::CompleteVisCodeDetected { mode, end_position, .. } => {
+                        log_info!("HUB", "决策: 检测到完整VIS信号，优先级最高。模式: {:?}", mode);
+                        log_info!("HUB", "信号完整性: ✅ 完整SSTV文件 (有前导音+VIS+停止位)");
+                        // 完整信号使用标准线性解码流程
+                        return self.decode_complete_sstv_signal(mode, end_position);
+                    },
+                    SignalEvent::IncompleteVisCodeDetected { mode, end_position, .. } => {
+                        log_info!("HUB", "决策: 检测到不完整VIS信号。模式: {:?}. 回退到迭代模式验证。", mode);
+                        // 对于不完整VIS，直接回退到更鲁棒的迭代模式验证
+                        // 此时 vis_end_position 可以作为 find_sync_point_robust 的一个起始搜索提示，
+                        // 但为了简化和通用性，_identify_mode_and_initial_sync_params 内部从 0 开始搜索。
+                        // 如果需要利用 vis_end_position，可以在 _identify_mode_and_initial_sync_params 中增加一个可选参数。
+                        // 但目前方案中，find_sync_point_robust(0, ...) 已经足够。
+                        return self._identify_mode_and_initial_sync_params().and_then(|(mode, initial_sync_pos, precise_duration)| {
+                            let mut decoder = ModeDecoder::new(self.sample_rate, mode);
+                            decoder.initialize_flywheel(initial_sync_pos, precise_duration);
+                            decoder.decode_from_flywheel(self.samples).map(|_| (mode, decoder.get_image_buffer().clone()))
+                        });
+                    },
+                    SignalEvent::VisCodeDetected { mode, end_position, .. } => {
+                        // 这是旧的兼容性VIS事件，其处理逻辑可以简化或直接回退
+                        log_info!("HUB", "决策: 收到兼容性VIS码事件，模式: {:?}. 尝试线性解码，失败则回退。", mode);
+                        // 尝试旧的线性解码路径，如果失败，则回退到迭代模式验证
+                        match self.decode_from_vis(mode, end_position) { // decode_from_vis 内部会尝试鲁棒同步
+                            Ok(result) => return Ok(result),
+                            Err(e) => {
+                                log_warn!("HUB", "兼容性VIS解码失败: {:?}. 启动迭代模式验证。", e);
+                                // 回退到迭代模式验证
+                                return self._identify_mode_and_initial_sync_params().and_then(|(mode, initial_sync_pos, precise_duration)| {
+                                    let mut decoder = ModeDecoder::new(self.sample_rate, mode);
+                                    decoder.initialize_flywheel(initial_sync_pos, precise_duration);
+                                    decoder.decode_from_flywheel(self.samples).map(|_| (mode, decoder.get_image_buffer().clone()))
+                                });
+                            }
+                        }
+                    },
+                    _ => {
+                        // 其他不期望的VIS事件类型，直接回退
+                        log_warn!("HUB", "决策: 收到未处理的VIS事件类型，启动迭代模式验证。");
+                        return self._identify_mode_and_initial_sync_params().and_then(|(mode, initial_sync_pos, precise_duration)| {
+                            let mut decoder = ModeDecoder::new(self.sample_rate, mode);
+                            decoder.initialize_flywheel(initial_sync_pos, precise_duration);
+                            decoder.decode_from_flywheel(self.samples).map(|_| (mode, decoder.get_image_buffer().clone()))
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. 如果VIS检测完全失败（vis_events_result 是 Err 或 None），则直接启动迭代模式验证
+        log_info!("DECISION", "VIS检测失败，启动迭代模式验证。");
+        self._identify_mode_and_initial_sync_params().and_then(|(mode, initial_sync_pos, precise_duration)| {
+            let mut decoder = ModeDecoder::new(self.sample_rate, mode);
+            decoder.initialize_flywheel(initial_sync_pos, precise_duration);
+            decoder.decode_from_flywheel(self.samples).map(|_| (mode, decoder.get_image_buffer().clone()))
+        })
+    }
+}
+
+
+III. UnifiedSstvDecoder::decode_incomplete_sstv_signal 的移除
+这个函数将不再需要，因为其逻辑已被新的迭代模式验证方案取代。
+
+伪代码:
+
+rust
+// 从 UnifiedSstvDecoder 中移除此函数
+// fn decode_incomplete_sstv_signal(&mut self, mode: SstvMode, _vis_end_position: usize) -> Result<(SstvMode, Vec<u8>)> { ... }
+
+
+IV. StreamDecoder 的集成
+StreamDecoder 负责实时音频流的处理。当它在 Listening 状态下无法通过 VIS 或 SyncDetector 快速识别模式时，它应该调用 UnifiedSstvDecoder 的新识别方法。
+
+函数名称: StreamDecoder::process_listening_state
+
+伪代码:
+
+rust
+impl StreamDecoder {
+    fn process_listening_state(&mut self) -> Result<StateTransition> {
+        // ... (现有VIS和SyncDetector的检测逻辑) ...
+
+        // 1. 优先使用VIS码检测 (现有逻辑不变)
+        // ...
+
+        // 2. 如果VIS失败，尝试使用SyncDetector (现有逻辑不变)
+        // ...
+
+        // 3. 如果VIS和SyncDetector都未能识别模式，且缓冲区积累了足够的数据，
+        //    则尝试调用 UnifiedSstvDecoder 的迭代模式识别方法。
+        //    我们需要确保缓冲区有足够的数据供 UnifiedSstvDecoder 分析（例如，至少5秒的音频）。
+        let min_buffer_for_iterative_recognition = (self.sample_rate as f64 * 5.0).round() as usize; // 5秒数据作为阈值
+        if self.audio_buffer.len() >= min_buffer_for_iterative_recognition {
+            log_info!("STREAM", "VIS/Sync检测失败，缓冲区数据充足，尝试统一解码器迭代模式识别。");
+
+            // 创建一个临时的 UnifiedSstvDecoder 实例来处理当前缓冲区
+            // 注意：这里传递的是整个 `self.audio_buffer` 的引用，
+            // UnifiedSstvDecoder 内部会对其进行分析。
+            let mut temp_unified_decoder = UnifiedSstvDecoder::new(&self.audio_buffer, self.sample_rate)?;
+
+            match temp_unified_decoder._identify_mode_and_initial_sync_params() {
+                Ok((mode, initial_sync_pos, precise_line_duration)) => {
+                    log_info!("STREAM", "统一解码器识别模式成功: {:?}, 初始同步点: {} 样本", mode, initial_sync_pos);
+                    self.current_mode = Some(mode);
+                    // `last_sync_position` 应该设置为 `initial_sync_pos`，
+                    // 因为这是 ModeDecoder 飞轮的起始锚点。
+                    self.last_sync_position = initial_sync_pos;
+
+                    // 初始化 ModeDecoder
+                    let mut new_mode_decoder = ModeDecoder::new(self.sample_rate as f64, mode);
+                    new_mode_decoder.initialize_flywheel(initial_sync_pos, precise_line_duration);
+                    self.mode_decoder = Some(new_mode_decoder);
+
+                    self.trigger_status_callback(StreamStatus::ModeDetected(mode));
+                    // 成功识别模式，转换到实时解码状态
+                    return Ok(StateTransition::MoveTo(StreamState::DecodingRealtime));
+                },
+                Err(e) => {
+                    // 迭代模式识别也失败了，记录警告
+                    log_warn!("STREAM", "统一解码器迭代模式识别失败: {:?}", e);
+                }
+            }
+        }
+
+        // 4. 如果没有找到信号，更新扫描偏移量并清理缓冲区 (现有逻辑不变)
+        // ...
+
+        Ok(StateTransition::Stay)
+    }
+}
+
+
+V. SstvFileApi 的集成
+SstvFileApi 已经通过 UnifiedSstvDecoder::decode_auto() 来进行文件解码。因此，一旦 UnifiedSstvDecoder::decode_auto() 内部逻辑被重构，SstvFileApi 将自动受益，无需额外修改。
+
+伪代码:
+
+rust
+impl SstvFileApi {
+    fn decode_internal<P1, P2>(
+        input_path: P1,
+        output_path: P2,
+        force_conversion: bool,
+    ) -> Result<FileDecodeResult> {
+        // ... (加载音频样本) ...
+
+        // UnifiedSstvDecoder::decode_auto() 将使用新的迭代模式验证逻辑
+        let mut decoder = UnifiedSstvDecoder::new(&samples, final_sample_rate)?;
+        let (mode, rgb_data) = decoder.decode_auto()?; // 这一行将触发新的中途解码逻辑
+
+        // ... (保存图像和生成报告) ...
+    }
+}
+
+
+总结：
+
+这个重构方案将使您的 SSTV 解码器在处理不完整、有噪声的实时或文件信号时，具备更强大的模式识别和解码能力。通过将核心的“假设-验证”逻辑封装在 UnifiedSstvDecoder 的私有方法中，并由其公共 API (decode_auto) 和 StreamDecoder 共同调用，实现了代码的复用性和通用性。同时，引入模式优先级排序将进一步优化实际使用中的体验。
+
+————————————————————————————
+
+
+### **重构计划：迭代验证式中途解码**
+
+#### **第一步：建立“模式优先级”基础 (修改 `sstv.rs`)**
+
+*   **目标**: 在 `SstvMode` 中实现方案中描述的 `get_prioritized_decodable_modes` 函数。这是后续所有逻辑的基础，并且此修改本身独立，不影响任何现有功能。
+*   **具体工作**:
+    1.  打开 `src/sstv.rs` 文件。
+    2.  在 `impl SstvMode` 代码块中，添加一个新的 `pub` 函数 `get_prioritized_decodable_modes() -> Vec<SstvMode>`。
+    3.  按照方案中的伪代码实现该函数：
+        *   创建一个包含高优先级模式（如 PD120, Robot36/72, Martin M1 等）的 `Vec`。
+        *   确保列表中的模式都是 `all_modes()` 函数所支持解码的。
+        *   添加 `all_modes()` 中有但尚未在优先级列表中的其他模式。
+        *   使用 `dedup()` 确保没有重复项。
+*   **`cargo check` 预期**:
+    *   **输出**: `Finished dev [unoptimized + debuginfo] target(s) in ...`
+    *   **分析**: 编译应该会顺利通过，没有任何警告。因为我们只是添加了一个全新的、尚未被任何代码调用的函数。
+
+#### **第二步：实现核心“假设-验证”逻辑 (修改 `unified_decoder.rs`)**
+
+*   **目标**: 在 `UnifiedSstvDecoder` 中创建方案核心的 `_identify_mode_and_initial_sync_params` 函数。此时它只是一个“孤立”的内部函数，还不会被调用。
+*   **具体工作**:
+    1.  打开 `src/unified_decoder.rs` 文件。
+    2.  在 `impl<'a> UnifiedSstvDecoder<'a>` 代码块中，添加一个新的私有函数 `_identify_mode_and_initial_sync_params(&mut self) -> Result<(SstvMode, usize, f64)>`。
+    3.  实现该函数：
+        *   调用 `SstvMode::get_prioritized_decodable_modes()` 获取要尝试的模式列表。
+        *   遍历列表中的每一种 `mode`。
+        *   在循环中，获取该 `mode` 的 `spec`，并计算出 `theoretical_line_duration_samples` 和 `pulse_duration_samples`。
+        *   调用 `self.find_sync_point_robust(...)` 函数进行验证。传入的参数应如方案所示，例如 `search_start_sample: 0`, `num_scans: 15`。
+        *   如果 `find_sync_point_robust` 返回 `Ok(...)`，则说明验证成功，立即 `return Ok(...)` 并带上识别出的模式和同步参数。
+        *   如果循环结束仍未成功，则 `return Err(...)`。
+*   **`cargo check` 预期**:
+    *   **输出**:
+        ```
+        warning: function `_identify_mode_and_initial_sync_params` is never used
+          --> src\unified_decoder.rs:LL:N
+           |
+        LL |     fn _identify_mode_and_initial_sync_params(&mut self) -> Result<(SstvMode, usize, f64)> {
+           |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+           |
+           = note: `#[warn(dead_code)]` on by default
+        ```
+    *   **分析**: 编译将通过，但会产生一个关于新函数是 `dead_code` 的警告。这完全符合预期，也遵循了您“先标记死代码”的规则。
+
+#### **第三步：改造 `decode_auto`，切换到新解码路径 (修改 `unified_decoder.rs`)**
+
+*   **目标**: 修改 `decode_auto` 函数，使其在VIS码解码失败时，调用第二步创建的新函数作为回退方案，并正式废弃（标记为死代码）旧的、基于 `SyncDetector` 的中途解码逻辑。
+*   **具体工作**:
+    1.  继续在 `src/unified_decoder.rs` 中修改。
+    2.  找到 `decode_auto` 函数。
+    3.  **重构VIS失败后的逻辑**：
+        *   保留 `vis_detector.detect_all_vis_events` 的调用和对 `CompleteVisCodeDetected` 事件的处理分支。
+        *   对于 `IncompleteVisCodeDetected`、`VisCodeDetected` 事件分支，以及 `if let Some(best_vis) = ...` 之后的 `else` 分支（即VIS完全失败的情况），将其现有逻辑全部替换为对 `self._identify_mode_and_initial_sync_params()` 的调用。
+        *   在调用成功后，根据返回的 `mode` 和同步参数，创建 `ModeDecoder` 实例，初始化飞轮，并调用 `decode_from_flywheel` 完成解码。
+    4.  **废弃旧代码**：
+        *   找到 `decode_incomplete_sstv_signal` 函数，在其上方添加 `#[allow(dead_code)]`。
+        *   找到 `decode_auto` 函数中，原先用于处理中途解码的整个代码块（从 `log_info!("DECISION", "🔍 VIS检测失败...")` 开始，到调用 `self.detect_sync_events()` 和 `self.identify_all_possible_modes()` 的部分），将其**完全删除**。这部分逻辑已经被对新函数的调用所取代。
+*   **`cargo check` 预期**:
+    *   **输出**:
+        ```
+        warning: function `decode_incomplete_sstv_signal` is never used
+          --> src\unified_decoder.rs:LL:N
+        
+        warning: function `decode_from_sync` is never used
+          --> src\unified_decoder.rs:LL:N
+        
+        warning: function `identify_all_possible_modes` is never used
+          --> src\unified_decoder.rs:LL:N
+        ```
+    *   **分析**: 编译将通过。`_identify_mode_and_initial_sync_params` 的 `dead_code` 警告会消失，因为它现在被 `decode_auto` 调用了。同时，会出现多个新的 `dead_code` 警告，指向 `decode_incomplete_sstv_signal` 和其他被新逻辑取代的旧辅助函数。这标志着核心重构已成功完成。
+
+#### **第四步：将新逻辑集成到 `StreamDecoder` (修改 `stream_decoder.rs` 和 `unified_decoder.rs`)**
+
+*   **目标**: 更新实时流解码器 `StreamDecoder`，使其在监听状态下也能利用 `UnifiedSstvDecoder` 的新识别能力。
+*   **具体工作**:
+    1.  在 `src/unified_decoder.rs` 中，将 `_identify_mode_and_initial_sync_params` 的函数签名改为 `pub(crate)`，并可选择重命名为 `identify_mode_and_initial_sync_params`，使其对同一 crate 下的 `stream_decoder` 可见。
+    2.  打开 `src/stream_decoder.rs` 文件。
+    3.  找到 `process_listening_state` 函数。
+    4.  **替换同步检测逻辑**：
+        *   保留函数开头的VIS码检测部分。
+        *   删除原有的“如果VIS失败，尝试使用同步信号检测”的代码块（即调用 `self.sync_detector.process_chunk` 和 `match_duration_to_mode` 的部分）。
+        *   **添加新逻辑**：在VIS检测失败后，增加一个检查，判断缓冲区中的数据是否足够（例如，`self.audio_buffer.len()` 是否大于5秒的样本量）。
+        *   如果数据充足，则按照方案伪代码：
+            *   创建一个临时的 `UnifiedSstvDecoder::new(&self.audio_buffer, self.sample_rate)?`。
+            *   调用 `temp_unified_decoder.identify_mode_and_initial_sync_params()`。
+            *   如果成功，则根据返回结果设置 `self.current_mode`，初始化 `ModeDecoder` 和飞轮，并直接转换状态到 `StreamState::DecodingRealtime`。
+    5.  **处理副作用**：
+        *   由于不再调用 `self.sync_detector`，`StreamDecoder` 结构体中的 `sync_detector: SyncDetector` 字段会变为未使用。
+        *   `process_synchronizing_state` 函数可能不再被调用，成为死代码。
+*   **`cargo check` 预期**:
+    *   **输出**:
+        ```
+        warning: field `sync_detector` is never read
+          --> src\stream_decoder.rs:LL:N
+        
+        warning: function `process_synchronizing_state` is never used
+          --> src\stream_decoder.rs:LL:N 
+        ```
+    *   **分析**: 编译通过。之前在 `unified_decoder.rs` 中的 `dead_code` 警告依然存在。此外，`stream_decoder.rs` 会出现 `sync_detector` 字段未使用和 `process_synchronizing_state` 函数未使用的警告。这表明 `StreamDecoder` 也已成功切换到新的解码路径。
+
+---
+
+完成以上四个步骤后，您的代码在功能上就完全实现了新方案的设计，同时也隔离了所有待清理的旧代码。下一步将是进行完整的测试，验证新逻辑在各种场景下都能正常工作，最后再统一清理所有被标记为 `dead_code` 和 `unused` 的部分。

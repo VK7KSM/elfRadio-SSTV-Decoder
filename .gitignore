@@ -1,0 +1,13 @@
+target/
+*.wav
+*.mp3
+*.png
+!documents/*.png
+Thumbs.db
+# 第三方参考资料（书、他人源码和程序、截图）只留在本地，不公开
+documents/参考资料/
+documents/Proposal for SSTV Mode Specifications/
+# 可重新生成的依赖和构建产物
+node_modules/
+examples/web_decoder/pkg/
+examples/web_decoder/target/

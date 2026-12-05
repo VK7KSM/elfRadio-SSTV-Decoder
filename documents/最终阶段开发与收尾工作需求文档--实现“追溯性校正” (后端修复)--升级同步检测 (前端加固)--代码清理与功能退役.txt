@@ -1,0 +1,111 @@
+---
+
+### **elfRadio-SSTV-Decoder 最终阶段开发与收尾工作需求文档**
+
+**版本:** 1.0
+**日期:** 2025-06-09
+**目标:** 指导一名新的AI开发助手，完成`elfRadio-SSTV-Decoder`项目的最后两个核心功能模块的开发与收尾工作，使其解码质量达到业界顶尖水平。
+
+#### **1.0 项目背景与开发者引导 (Project Background & Developer Onboarding)**
+
+欢迎加入`elfRadio-SSTV-Decoder`项目！在开始编码前，请花几分钟时间理解我们项目的当前状态和核心架构。
+
+**1.1 项目目标**
+我们的核心目标是打造一个世界级的SSTV解码器，其实时流式解码的图像质量（几何稳定性、抗干扰能力）要达到甚至超越业界标杆软件，如 `RX-SSTV`。
+
+**1.2 核心架构概览**
+本解码器采用流式处理架构，核心逻辑分布在以下几个关键文件中：
+*   `src/stream_decoder.rs`: **“总指挥”**。这是一个高层状态机，负责管理音频缓冲区、驱动整个解码流程（从监听->识别->同步->解码->完成），并与前端UI通信。
+*   `src/mode_decoders.rs`: **“解码引擎”**。这是所有核心解码算法的所在地，尤其是**飞轮 (Flywheel)**同步系统，负责逐行处理音频数据，并将像素写入图像缓冲区。**我们接下来的大部分修改将集中在这里。**
+*   `src/sstv.rs`: **“模式字典”**。定义了所有SSTV模式的技术规格（如行长、同步时间等）。
+*   `src/unified_decoder.rs`: **“离线解码专家”**。用于解码本地音频文件，其鲁棒的同步点搜索算法 (`find_sync_point_robust`) 是我们代码库中最成熟的部分之一。
+
+**1.3 当前飞轮状态：“观测器-控制器”模型**
+经过多轮迭代，我们已经实现了一套非常先进的飞轮同步系统，它由两个协同工作的核心部分构成：
+1.  **长期速度控制器 (观测器):** 通过“长期记忆”(`last_trusted_raw_position`)和EMA算法，精确地建模并持续适应信号的时钟漂移，动态调整`adaptive_line_duration_samples`。
+2.  **短期相位控制器 (控制器):** 引入了“死区(Dead Zone)”概念。在信号稳定、相位误差极小时，它完全不进行修正，以保证绝对的图像平滑度。
+
+这个架构已经成功**根治了**图像的长期倾斜、抖动和短期振荡。但是，它是一个纯粹的**“前向纠错”**系统，无法应对**突发的、剧烈的信号冲击**，这正是我们要解决的最后难题。
+
+#### **2.0 最终开发路线图**
+
+我们将严格按照以下顺序，分两阶段完成最后的开发工作：
+
+1.  **第一阶段：“不死鸟”系统 — 实现“追溯性校正” (后端修复)**
+2.  **第二阶段：“鹰眼”系统 — 升级同步检测 (前端加固)**
+3.  **第三阶段：代码清理与功能退役**
+
+---
+
+#### **3.0 第一阶段：“不死鸟”系统 — 实现“追溯性校正” (后端修复)**
+
+**3.1 目标**
+为解码器引入“后悔药”机制。当遭遇无法通过现有飞轮机制平滑处理的“灾难性同步失败”时，系统能够自动回滚状态、在后台静默重绘受污染的图像行，并用正确的数据替换前端已显示的错误图像。
+
+**3.2 详细开发需求**
+*本阶段的开发需求，将严格遵循`documents/引入“追溯性校正”机制，实现解码器自我修复.txt`文档中的规划。该文档的设计是正确且经过深思熟虑的。*
+
+**3.2.1 需求一：在 `StreamDecoder` 中建立“状态历史缓冲区”**
+*   **目标:** `src/stream_decoder.rs`
+*   **任务:**
+    1.  定义 `LineStateSnapshot` 结构体，包含 `line_number: u32` 和 `flywheel_state: Flywheel`。
+    2.  在 `StreamDecoder` 结构体中，增加 `state_history: VecDeque<LineStateSnapshot>` 字段，并设定一个固定长度（例如`10`）。
+    3.  在 `process_decoding_realtime_state` 函数中，每次调用 `mode_decoder.process_line` **之前**，将当前飞轮状态的快照存入 `state_history`。
+
+**3.2.2 需求二：在 `ModeDecoder` 中实现“冲击检测”**
+*   **目标:** `src/mode_decoders.rs`
+*   **任务:**
+    1.  创建新的 `pub enum LineProcessingResult`，包含 `Success`, `DataInsufficient`, `CatastrophicFailure`, `FatalError` 四个变体。
+    2.  将 `ModeDecoder::process_line` 的返回类型从 `Result<usize>` 修改为 `LineProcessingResult`。
+    3.  在 `process_line` 的 `REJECT` 分支（即 `phase_error > jitter_tolerance`）中，增加一个判断：如果 `phase_error` 超过一个更高的阈值（例如 `jitter_tolerance * 2.5`），则立即返回 `LineProcessingResult::CatastrophicFailure`。
+
+**3.2.3 需求三：在 `StreamDecoder` 中编排“回滚与重绘”流程**
+*   **目标:** `src/stream_decoder.rs`
+*   **任务:**
+    1.  在 `process_decoding_realtime_state` 的主循环中，匹配 `process_line` 返回的 `LineProcessingResult`。
+    2.  当匹配到 `CatastrophicFailure` 时，执行“追溯性校正”：
+        a. 从 `state_history` 回滚到事故发生前（例如3行前）的健康飞轮状态。
+        b. 使用回滚后的健康状态，在后台以“安全模式”（完全信任飞轮预测）静默重绘受污染的几行图像。
+        c. 将重绘的行数据（行号 + RGB数据）打包。
+        d. 更新 `StreamStatus` 枚举，增加一个新的变体 `LinesCorrected { corrected_lines: Vec<(u32, Vec<u8>)> }`。
+        e. 通过状态回调，将 `LinesCorrected` 消息发送给前端。**（前端JS需要新增逻辑来处理此消息，并替换对应行的图像内容）**
+
+**3.2.4 需求四：保留并适配现有机制**
+*   **目标:** `src/mode_decoders.rs` 和 `src/stream_decoder.rs`
+*   **任务:**
+    1.  确保“相位偏差补偿器”（`phase_error_accumulator`）的逻辑被完整保留。
+    2.  在执行“追溯性校正”的状态回滚时，必须将飞轮的 `phase_error_accumulator` 重置为 `0.0`，以开始一个新的、干净的观察周期。
+
+---
+
+#### **4.0 第二阶段：“鹰眼”系统 — 升级同步检测 (前端加固)**
+
+**4.1 目标**
+在第一阶段的“终极保险”建立后，我们回到问题的根源，加固 `find_sync_pulse` 函数，使其能抵抗常见的脉冲噪声干扰，从源头上大幅减少“灾难性同步失败”的发生频率。
+
+**4.2 核心任务：重构 `find_sync_pulse` 函数**
+*   **目标:** `src/mode_decoders.rs`
+*   **任务:**
+    1.  **实现“能量+结构”双重验证机制：**
+        a. **阶段一（能量定位）:** 保留现有的逻辑，使用 `Goertzel` 算法在搜索窗口内找到能量最强的候选点。
+        b. **阶段二（结构验证）:** 在该候选点周围的一个完整同步脉冲时长内（例如`Robot72`为9ms），执行**多次Goertzel检测**。例如，可以在脉冲的起始、中间、结束三个时间点分别进行检测。
+    2.  **增加置信度判断：** 只有当这多个时间点的`1200Hz`能量都稳定且强劲时，才确认这是一个结构完整的、可信的同步脉冲。如果只有一点能量爆表，其他点很弱，则判定为噪声，并返回`Err`，让飞轮系统接管。
+
+**4.3 关键参考资料**
+*   **[必须]** 在实现“结构验证”时，开发者**必须**仔细查阅 `documents/Proposal for SSTV Mode Specifications` 文件夹中的官方SSTV模式技术规格文档。每种模式的同步脉冲时长（`sync_time`）都不同，必须根据当前解码模式的 `spec` 来动态设定验证的时长和采样点，避免因硬编码导致的识别失败。
+
+---
+
+#### **5.0 第三阶段：代码清理与功能退役**
+
+**5.1 目标**
+在“追溯性校正”和“鹰眼同步”两大核心功能稳定运行后，移除系统中已被取代的、冗余的旧功能，以简化代码库和用户界面。
+
+**5.2 核心任务：移除“全局校正”功能**
+*   **目标:** `stream_decoder.rs`, `server.rs`, `app.js`, `index.html`
+*   **任务:**
+    1.  **[后端]** 在 `stream_decoder.rs` 中，将 `run_global_correction` 函数及其相关逻辑标记为`#[allow(dead_code)]`或直接删除。
+    2.  **[后端API]** 在 `examples/server.rs` 中，移除处理 `{"type":"runCorrection"}` 消息的WebSocket API入口。
+    3.  **[前端UI]** 在 `examples/elfRadio_SSTV_web_decoder/web/index.html` 中，删除 `id="correctionBtn"` 的“全局校正”按钮。
+    4.  **[前端逻辑]** 在 `examples/elfRadio_SSTV_web_decoder/web/app.js` 中，删除与 `correctionBtn` 相关的所有事件绑定和处理函数。
+    5.  **[状态机]** 移除 `StreamState` 中的 `AwaitingCorrection` 状态，解码完成后直接进入 `Finished` 状态。

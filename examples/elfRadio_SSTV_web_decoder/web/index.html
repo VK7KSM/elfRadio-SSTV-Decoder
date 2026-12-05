@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>elfRadio_SSTV解码器 - 网页版</title>
+    <link rel="stylesheet" href="styles.css">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📻</text></svg>">
+</head>
+<body>
+    <div class="container">
+        <!-- 头部 -->
+        <header class="header">
+            <h1>🎵 elfRadio_SSTV解码器 - 网页版</h1>
+            <p class="subtitle">elfradio_sstv_decoder《电台精灵》SSTV解码器_实时解码演示网页版</p>
+        </header>
+
+        <!-- 主要内容区域 -->
+        <div class="main-content">
+            <!-- 控制面板 -->
+            <div class="control-panel">
+                <div class="control-group">
+                    <h3>🎤 音频控制</h3>
+                    <div class="button-group">
+                        <button id="startBtn" class="btn btn-primary">
+                            <span class="btn-icon">▶️</span>
+                            开始录音解码
+                        </button>
+                        <button id="stopBtn" class="btn btn-secondary" disabled>
+                            <span class="btn-icon">⏹️</span>
+                            停止解码
+                        </button>
+                        <button id="resetBtn" class="btn btn-warning">
+                            <span class="btn-icon">🔄</span>
+                            重置解码器
+                        </button>
+                    </div>
+                    <div class="file-input-group">
+                        <label for="audioFile" class="file-label">
+                            <span class="btn-icon">📁</span>
+                            选择音频文件解码
+                        </label>
+                        <input type="file" id="audioFile" accept=".wav,.mp3,.ogg" style="display: none;">
+                        <span id="fileName" class="file-name">未选择文件</span>
+                    </div>
+                </div>
+
+                <div class="control-group">
+                    <h3>📊 解码状态</h3>
+                    <div class="status-item" style="margin-bottom: 15px; display: flex; align-items: center; justify-content: space-between;">
+                        <label for="manualModeSelect" style="flex-shrink: 0; margin-right: 10px;">手动模式:</label>
+                        <select id="manualModeSelect" class="status-value" style="width: 160px; text-align-last: right;" disabled>
+                            <option value="auto" selected>自动识别</option>
+                            <option value="MartinM1">Martin M1</option>
+                            <option value="MartinM2">Martin M2</option>
+                            <option value="ScottieS1">Scottie S1</option>
+                            <option value="ScottieS2">Scottie S2</option>
+                            <option value="ScottieDx">Scottie DX</option>
+                            <option value="Robot36">Robot 36</option>
+                            <option value="Robot72">Robot 72</option>
+                            <option value="Pd120">PD 120</option>
+                        </select>
+                    </div>
+                    <div class="status-grid">
+                        <div class="status-item">
+                            <label>当前状态:</label>
+                            <span id="decoderStatus" class="status-value">未启动</span>
+                        </div>
+                        <div class="status-item">
+                            <label>检测模式:</label>
+                            <span id="detectedMode" class="status-value">未检测到</span>
+                        </div>
+                        <div class="status-item">
+                            <label>解码进度:</label>
+                            <span id="decodingProgress" class="status-value">0%</span>
+                        </div>
+                        <div class="status-item">
+                            <label>缓冲区使用:</label>
+                            <span id="bufferUsage" class="status-value">0%</span>
+                        </div>
+                    </div>
+                    <div class="progress-container">
+                        <div id="progressBar" class="progress-bar">
+                            <div id="progressFill" class="progress-fill"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 图像显示区域 -->
+            <div class="image-panel">
+                <div class="image-header">
+                    <h3>🖼️ 解码图像</h3>
+                    <div class="image-controls">
+                        <button id="correctionBtn" class="btn btn-action" style="display: none;" disabled>
+                            <span class="btn-icon">✨</span>
+                            全局校正
+                        </button>
+                        <button id="saveImageBtn" class="btn btn-success" disabled>
+                            <span class="btn-icon">💾</span>
+                            保存图像
+                        </button>
+                        <button id="fullscreenBtn" class="btn btn-info">
+                            <span class="btn-icon">🔍</span>
+                            全屏查看
+                        </button>
+                    </div>
+                </div>
+                <div class="canvas-container">
+                    <canvas id="sstvCanvas" class="sstv-canvas"></canvas>
+                    <div id="canvasOverlay" class="canvas-overlay">
+                        <div class="overlay-content">
+                            <div class="overlay-icon">📻</div>
+                            <div class="overlay-text">等待音频输入...</div>
+                            <div class="overlay-subtext">点击"开始录音解码"或选择音频文件</div>
+                        </div>
+                    </div>
+                </div>
+                
+                <!-- 图像信息面板 -->
+                <div class="image-info">
+                    <div class="info-row">
+                        <span>图像尺寸: <span id="imageSize">320x256</span></span>
+                        <span>解码行数: <span id="decodedLines">0/256</span></span>
+                        <span>解码时间: <span id="decodeTime">0.00s</span></span>
+                    </div>
+                </div>
+
+                <!-- 音频播放器 -->
+                <div class="audio-player" id="audioPlayerContainer" style="display: none;">
+                    <h4>🎵 录音回放</h4>
+                    <audio id="audioPlayer" controls style="width: 100%; margin-bottom: 10px;">
+                        您的浏览器不支持音频播放。
+                    </audio>
+                    <div class="audio-controls">
+                        <a id="downloadBtn" class="btn btn-success" download="recording.wav" style="display: none;">
+                            <span class="btn-icon">⬇️</span>
+                            下载录音WAV文件
+                        </a>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 日志面板（可折叠） -->
+        <div class="log-panel">
+            <div id="logHeader" class="log-header">
+                <h3>📋 解码日志</h3>
+                <span id="logToggle" class="log-toggle">▼</span>
+            </div>
+            <div id="logContent" class="log-content">
+                <div class="log-controls">
+                    <button id="clearLogBtn" class="btn btn-small">清空日志</button>
+                    <button id="exportLogBtn" class="btn btn-small">导出日志</button>
+                    <label>
+                        <input type="checkbox" id="autoScroll" checked>
+                        自动滚动
+                    </label>
+                </div>
+                <div id="logMessagesContainer" style="max-height: 250px; overflow-y: auto;">
+                <div id="logMessages" class="log-messages"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 页脚 -->
+        <footer class="footer">
+            <div class="footer-content">
+                <div class="footer-section">
+                    <h4>关于</h4>
+                    <p>elfRadio_sstv_decoder是基于自适应锁相环PLL架构和Goertzel算法开发的超高性能SSTV解码器Rust库。</p>
+                </div>
+                <div class="footer-section">
+                    <h4>支持的模式</h4>
+                    <p>Martin M1/M2, Scottie S1/S2/DX, Robot36/72, PD120等主流SSTV模式。</p>
+                </div>
+                <div class="footer-section">
+                    <h4>技术支持</h4>
+                    <p>如有问题，请访问 <a href="https://github.com/elfradio/elfRadio-SSTV-Decoder" target="_blank">GitHub项目页面</a></p>
+                </div>
+            </div>
+            <div class="footer-bottom">
+                <p>&copy; 2024 elfRadio VK7KSM. 基于MIT协议开源。</p>
+            </div>
+        </footer>
+    </div>
+
+    <!-- 加载纯JavaScript应用 -->
+    <script src="app.js"></script>
+</body>
+</html> 

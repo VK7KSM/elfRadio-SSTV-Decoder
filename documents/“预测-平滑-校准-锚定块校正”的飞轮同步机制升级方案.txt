@@ -1,0 +1,333 @@
+解码麦克风采集的实时音频信号输出画面扭曲的根本原因在于，发送端（麦克风/浏览器）与接收端（服务器）之间的时钟漂移（Clock Drift），而当前的飞轮（Flywheel）同步机制未能有效地补偿这种漂移。
+
+为什么解码本地文件和实时音频差异如此之大？
+本地文件 (单一时钟，稳定)：当解码一个WAV文件时，整个音频信号是由同一个时钟（录制设备的声卡）产生的。这个时钟可能不完美（比如它的446.4ms行长可能实际是445.74ms），但它在整个文件内是稳定且一致的。因此，我们的“15行精确扫描”计算出的precise_duration (7131.82样本) 是一个在整个文件范围内都有效的“黄金标准”。飞轮用这个固定的值去预测，每次都能准确命中。
+
+实时音频 (双时钟，漂移)：当您通过麦克风采集并进行流式解码时，存在两个独立的时钟：
+
+发送方时钟：您的电脑或手机的声卡，它以一个速率生成音频样本。
+接收方时钟：服务器的内部时钟，它以另一个速率处理音频样本。
+这两个时钟永远不可能完全一致。即使它们都标称16000Hz，实际频率也可能有百万分之几（PPM）的差异。这个微小的差异会不断累积，导致时钟漂移。
+
+核心问题在于 mode_decoders.rs 中的 Flywheel 结构体过于简单，它被设计用来处理时钟稳定的本地文件，但无法应对实时音频流中必然存在的时钟漂移。
+
+它本质上是一个一阶控制系统，只能修正位置偏差，而无法修正速度偏差。我们需要一个能同时调整位置和速度的二阶控制系统，也就是一个真正的锁相环（PLL）思想的飞轮。
+
+为了解决这个问题，我们需要对Flywheel进行一次重大升级，让它从一个“固定速度”的飞轮，进化成一个能够同时调整位置和速度的“自适应飞轮” (Adaptive Flywheel)。这个新的飞轮不仅要平滑last_sync_position，更要根据实际测量的行长，不断地、平滑地更新precise_line_duration_samples本身。
+
+需要将现有的飞轮同步机制升级为一个三步走的“预测-平滑-校准”模型：
+
+预测 (Predict)：飞轮根据其内部的“速度”（行长）预测下一行的同步位置。
+
+平滑 (Smooth)：解码器在预测位置附近寻找实际同步点，并用一个平滑算法（您当前的correction_factor逻辑）来消除短期、随机的信号抖动（Jitter），保证行与行之间的平滑过渡。
+
+校准 (Calibrate & Retrofit)：（此为新增核心） 每解码N行（例如32行），解码器会暂停一瞬间，回顾这N行的同步历史，进行一次“全局校准”：
+计算精确漂移率：通过对这N行的同步点进行锚定线性回归，计算出与前一块图像无缝衔接的、极其精确的平均行长。
+更新导航系统：用这个新的精确行长来强制更新飞轮的内部速度，用于后续所有行的预测。
+修正历史图像：使用新的精确时序，重新解码刚刚完成的这N行图像，并将校正后的、笔直的图像数据覆盖到缓冲区中。
+这个过程，在视觉上就完美复现了RX-SSTV的“缓慢偏移 -> 突然摆正”的效果，最终得到一个笔直、稳定的图像。
+
+概念性代码修改方案
+修改将主要集中在 mode_decoders.rs 文件中，stream_decoder.rs 需要少量代码配合，而 unified_decoder.rs 无需修改。
+
+1. mode_decoders.rs - 核心引擎升级
+这是所有修改的集中地。我们将增强 ModeDecoder，赋予它回顾和修正历史的能力，并确保修正的连续性。
+
+1.1. 增强 Flywheel 和 ModeDecoder 结构体
+我们需要为 ModeDecoder 添加新的状态字段来支持周期性校准，并使 Flywheel 适应流式解码。
+
+文件: src/mode_decoders.rs
+结构体: Flywheel
+修改: 将 precise_line_duration_samples: f64 重命名为 adaptive_line_duration_samples: f64，以表明其可变性。
+新增: is_streaming_mode: bool 标志，用于激活校准逻辑。
+新增: correction_factor: f64 和 search_window_factor: f64，将这些参数移入飞轮内部，使其更自洽。
+结构体: ModeDecoder
+新增: line_history: Vec<(usize, usize)>，用于存储当前块的 (行号, 解码起始样本位置)。
+新增: calibration_interval: usize，例如设置为 32。
+新增: last_calibration: Option<(f64, f64)>，用于存储上一个块校准后的 (斜率, 截距)，这是实现锚定的关键。
+
+1.2. 修改 ModeDecoder::initialize_flywheel
+函数: initialize_flywheel
+修改: 创建一个新变体 initialize_flywheel_streaming，它接受一个 is_streaming: bool 参数。
+StreamDecoder 在启动中途解码时，会调用此函数并设置 is_streaming: true。
+UnifiedSstvDecoder 在解码本地文件时，仍调用旧的 initialize_flywheel，它内部会调用新函数并设置 is_streaming: false，以保持原有功能不变。
+
+1.3. 修改 ModeDecoder::process_line
+函数: process_line
+修改:
+返回值: 将返回类型从 Result<usize> 修改为 Result<ProcessedLineInfo>，其中 ProcessedLineInfo 是一个新结构体，包含 decoding_start_pos: usize 和一个可选的 block_corrected: Option<std::ops::Range<usize>>。
+逻辑:
+在成功解码一行后，如果 flywheel.is_streaming_mode 为 true，则将 (line_num, decoding_start_pos) 推入 line_history。
+检查 line_history.len() 是否达到 calibration_interval。
+如果达到，则调用新的 _run_global_calibration 方法。
+将 _run_global_calibration 返回的修正范围（如果有）放入 ProcessedLineInfo 的 block_corrected 字段中并返回。
+
+1.4. 新增 ModeDecoder::_run_global_calibration
+函数: _run_global_calibration(&mut self, samples: &[f32]) -> Result<std::ops::Range<usize>>
+伪代码:
+rust
+// 伪代码
+fn _run_global_calibration(&mut self, samples: &[f32]) -> Result<std::ops::Range<usize>> {
+    // 1. 从 line_history 获取当前块的同步点
+    let points: Vec<(f64, f64)> = self.line_history.iter().map(|(l, p)| (*l as f64, *p as f64)).collect();
+
+    // 2. 【锚定块校正】
+    let (new_slope, new_intercept) = if let Some((prev_slope, prev_intercept)) = self.last_calibration {
+        // 后续块：执行锚定回归
+        // 计算上一个块的最后一个点作为锚点
+        let last_line_of_prev_block = self.line_history.first().unwrap().0 - 1;
+        let anchor_point = (
+            last_line_of_prev_block as f64,
+            prev_intercept + prev_slope * last_line_of_prev_block as f64
+        );
+
+        // 执行一个必须通过 anchor_point 的线性回归
+        Self::constrained_linear_regression(&points, anchor_point)?
+    } else {
+        // 第一个块：执行标准线性回归
+        Self::linear_regression(&points)?
+    };
+
+    // 3. 【更新导航系统】更新飞轮的速度
+    self.flywheel.as_mut().unwrap().adaptive_line_duration_samples = new_slope;
+
+    // 4. 【修正历史图像】
+    for (line_num, _) in &self.line_history {
+        // 计算该行校正后的精确起始位置
+        let corrected_start_pos = (new_intercept + new_slope * *line_num as f64).round() as usize;
+
+        // 重新解码并覆盖图像缓冲区
+        let line_channels = self.decode_single_line(samples, *line_num, corrected_start_pos)?;
+        self.write_line_to_buffer(*line_num, &line_channels)?;
+    }
+
+    // 5. 【传递锚点】保存本次校准结果，作为下一个块的锚点
+    self.last_calibration = Some((new_slope, new_intercept));
+
+    // 6. 清理并返回
+    let corrected_range = self.line_history.first().unwrap().0..self.line_history.last().unwrap().0 + 1;
+    self.line_history.clear();
+
+    Ok(corrected_range)
+}
+
+1.5. 新增 constrained_linear_regression 辅助函数
+函数: constrained_linear_regression(points: &[(f64, f64)], anchor: (f64, f64)) -> Option<(f64, f64)>
+实现方法:
+这是一个数学问题。对于一条必须通过点 (x0, y0) 的直线 y = mx + c，我们有 c = y0 - m*x0。
+将所有数据点 (xi, yi) 转换为相对于锚点的坐标 (xi - x0, yi - y0)。
+对这些新坐标执行一个没有截距的线性回归，即求解 y' = m*x'。
+斜率 m 的计算公式为 m = sum(x'_i * y'_i) / sum(x'_i * x'_i)。
+计算出 m 后，再用 c = y0 - m*x0 计算出截距 c。
+
+2. stream_decoder.rs - 配合校准
+StreamDecoder 作为调用者，需要对 ModeDecoder 的变化做出响应。
+
+函数: process_decoding_realtime_state
+修改:
+在循环中，检查 mode_decoder.process_line() 返回的 ProcessedLineInfo。
+伪代码:
+rust
+// 伪代码
+loop {
+    // ...
+    let line_result = mode_decoder.process_line(...);
+
+    match line_result {
+        Ok(info) => {
+            // 正常触发新解码行的回调
+            self.trigger_line_callback(self.current_line);
+
+            // 如果有块被修正，重新发送修正后的行给前端
+            if let Some(corrected_range) = info.block_corrected {
+                println!("[STREAM] 接收到块校正信号，重新发送行 {}-{}", corrected_range.start, corrected_range.end);
+                for line_num in corrected_range {
+                    self.trigger_line_callback(line_num as u32);
+                }
+            }
+
+            // ... 更新行号等状态
+        },
+        // ...
+    }
+}
+
+3. unified_decoder.rs - 无需修改
+此文件负责初始识别，其逻辑与流式解码中的周期性校准无关，因此无需任何修改，保证了现有文件解码功能的稳定性。
+
+————————————————————
+
+锚定块校正 (Anchored Block Correction)的核心思想是：第一次校准建立全局基准，后续所有校准都必须与这个基准对齐，确保图像的几何连续性。
+
+全局锚点的建立 (第一个块)
+
+当解码器处理完第一个块（例如前32行）并触发校准时，它会执行一次标准的线性回归。
+这次回归会计算出一条最佳拟合直线 y = m0*x + c0，其中 m0 是这个块内最精确的平均行长（斜率），c0 是理论上第0行的图像起始位置（截距）。
+这个 (m0, c0) 参数对，就成为了整个解码过程的初始基准。
+解码器使用这个基准，回顾性地修正前32行的图像，并更新飞轮的内部速度为 m0。
+最关键的是，解码器会保存这个基准 (m0, c0)。
+锚定校准 (后续所有块)
+
+当解码器处理完第二个块（例如第32-63行）并再次触发校准时，它不再进行独立的线性回归。
+取而代之，它会执行一次锚定线性回归。这个回归算法的目标是：找到一条新的直线 y = m1*x + c1，它不仅要尽可能地拟合当前块（32-63行）的同步点，还必须通过前一个块的最后一个点（第31行）的精确校正后位置。
+这个“精确校正后位置”是通过前一个块的基准计算出来的：y_anchor = m0 * 31 + c0。
+通过这种方式，新计算出的校正直线（以及它代表的slope和intercept）与前一个块的校正直线在交界处是完美衔接的。
+解码器随后用这个新的、已被锚定的参数来修正第32-63行的图像。
+迭代与传递
+
+这个过程不断重复。第3个块的校准会锚定在第2个块修正后的最后一个点上，以此类推。
+这保证了整个图像虽然是分块校正的，但每一块都与前一块无缝对齐，形成一个整体笔直的图像，彻底解决了“画面分割”问题。
+
+——————————————————————————————————————————
+
+在具体代码修改中，采用下面更简单的实现方案：
+
+---
+
+### **代码修改计划：三步实现“自适应飞轮 + 全局校正”**
+
+本计划严格遵循最小化修改原则，核心改动将集中在 `mode_decoders.rs`，并确保现有文件解码功能不受影响。
+
+#### **第一步：引擎升级 — 增强飞轮与解码器核心结构**
+
+**标题：** `Step 1: Engine Upgrade - Enhance Flywheel and Decoder Core Structures`
+
+**内容：**
+1.  **修改 `Flywheel` 结构体 (`src/mode_decoders.rs`)**：
+    *   将 `precise_line_duration_samples: f64` 重命名为 `adaptive_line_duration_samples: f64`。
+    *   新增 `speed_ema_alpha: f64` 字段，用于存储速度校正的学习率（例如 `0.05`）。
+2.  **修改 `ModeDecoder` 结构体 (`src/mode_decoders.rs`)**：
+    *   新增 `is_streaming_mode: bool` 字段。这个标志位至关重要，它将作为开关，决定是否启用自适应飞轮和最终校正逻辑，从而隔离对文件解码功能的影响。
+    *   新增 `line_history: Vec<(usize, usize)>` 字段，用于存储流式解码过程中每一行的 `(行号, 平滑后的同步位置)`。
+3.  **修改 `ModeDecoder::new` 和 `initialize_flywheel`**：
+    *   在 `new()` 函数中初始化新字段：`is_streaming_mode: false`, `line_history: Vec::new()`。
+    *   在 `initialize_flywheel()` 中，根据 `is_streaming_mode` 的值来设置飞轮的参数（例如，流式模式下使用较小的搜索窗口和校正因子）。
+4.  **修改 `StreamDecoder::process_listening_state` (`src/stream_decoder.rs`)**：
+    *   在创建 `ModeDecoder` 实例后，立刻设置 `mode_decoder.is_streaming_mode = true;`。
+
+**`cargo check` 预期输出：**
+*   **编译失败**。预期会报告大量关于 `precise_line_duration_samples` 字段不存在的编译错误，以及关于新字段 `is_streaming_mode` 和 `line_history` 未被使用的警告。这是正常的，因为我们只修改了结构，还未修改使用它们的代码。
+
+---
+
+#### **第二步：过程优化 — 实现自适应飞轮的实时追踪**
+
+**标题：** `Step 2: Process Optimization - Implement Adaptive Flywheel's Real-time Tracking`
+
+**内容：**
+1.  **修改 `ModeDecoder::process_line` (`src/mode_decoders.rs`)**：
+    *   包裹核心逻辑在 `if self.is_streaming_mode { ... } else { ... }` 中。
+    *   **在 `if` 分支（流式模式）中实现完整的自适应飞轮逻辑：**
+        a.  **预测 (Prediction)**：使用 `flywheel.adaptive_line_duration_samples` 进行预测。
+        b.  **测量 (Measurement)**：调用 `find_sync_pulse` 查找实际同步点。如果找到，计算出 `measured_duration`（当前行长）和 `phase_error`（位置误差）。
+        c.  **速度校正 (Speed Correction)**：实现EMA（指数移动平均）算法，用 `measured_duration` 来微调 `flywheel.adaptive_line_duration_samples`。
+        d.  **位置校正 (Position Correction)**：使用现有的平滑算法，结合 `phase_error` 来计算平滑后的 `smoothed_pos`。
+        e.  **历史记录**：如果成功找到同步点，将 `(line_num, smoothed_pos)` 存入 `self.line_history`。
+    *   **在 `else` 分支（文件模式）中保留原有逻辑**：继续使用固定的行长进行预测和位置平滑，不做任何速度调整和历史记录，确保文件解码功能不变。
+
+**`cargo check` 预期输出：**
+*   **编译成功，但有警告**。`mode_decoders.rs` 中因重命名字段导致的编译错误将被修复。但编译器会警告我们 `line_history` 字段只被写入但从未被读取，并且可能会警告将要创建的最终校正函数尚未使用。
+
+---
+
+#### **第三步：全局校正与最终整合 — 实现最终重绘并连接流解码器**
+
+**标题：** `Step 3: Global Correction & Final Integration - Implement Final Redraw and Connect Stream Decoder`
+
+**内容：**
+1.  **新增 `ModeDecoder::run_final_correction` (`src/mode_decoders.rs`)**：
+    *   创建一个新的 `pub` 函数，它只在 `self.is_streaming_mode` 为 `true` 时执行。
+    *   **实现RANSAC + 全局线性回归**：对 `self.line_history` 中的数据进行处理，先用RANSAC思想剔除异常点，然后进行线性回归，计算出全局最精确的 `slope`（最终行长）和 `intercept`（最终起始位置）。
+    *   **实现重绘**：遍历 `self.line_history`，使用回归结果计算每一行**校正后的精确位置**，然后调用 `decode_single_line` 和 `write_line_to_buffer` 覆盖图像缓冲区中对应的数据。
+2.  **新增 `linear_regression` 辅助函数 (`src/mode_decoders.rs`)**：
+    *   在 `ModeDecoder` 的 `impl` 块外部或作为私有方法，添加实现标准线性回归的数学计算函数。
+3.  **修改 `stream_decoder.rs` 以驱动最终校正**：
+    *   在 `append_to_buffer` 方法中，**禁用或注释掉**清理旧音频数据的逻辑，并添加注释说明原因（为最终校正保留完整音频）。
+    *   在 `process_state_machine` 的 `StreamState::Completed` 状态处理分支中，**在清空缓冲区之前**，调用 `mode_decoder.run_final_correction(&self.audio_buffer)`。
+    *   在成功调用后，可以考虑触发一个新的 `StreamStatus::CorrectionComplete` 状态，以便前端能够明确知道可以获取最终的完美图像。
+
+**`cargo check` 预期输出：**
+*   **成功通过**。所有新旧功能被完整地串联起来，所有字段和函数都得到了使用，预期不会有任何错误或警告。
+
+————————————————————————
+
+全局校正和重绘的重新修正方案
+
+
+1.  **交互流程变更**：流式解码完成后，系统进入一个“待校正”状态。解码器本身不自动执行任何操作，而是等待用户在前端点击新增的“全局校正”按钮。
+2.  **后端逻辑重构**：后端不再使用我之前新增的 `run_final_correction` 函数。取而代之的是，当收到前端的“执行校正”指令后，它将把内存中缓存的完整录音数据，**作为一个“不完整的本地SSTV音频文件”**，重新送入`UnifiedSstvDecoder`中进行解码。
+3.  **复用与隔离**：这个“重解码”流程将**复用** `UnifiedSstvDecoder` 中为解码本地文件而设计的、稳定可靠的 `find_sync_point_robust` 等核心函数，但会**跳过**模式识别步骤（因为模式已知）。这将确保最终的校正拥有与解码高质量本地文件完全一致的精度，并彻底隔离了实时解码阶段可能产生的任何状态污染。
+
+---
+
+原有全局校正和重绘无法输出高质量图片的问题根源 
+
+真正的根源在于之前设计的 `run_final_correction` 函数本身存在逻辑缺陷。它虽然进行了线性回归，但它对起始点（截距）的处理、以及对异常点的容忍度依然不够鲁棒。相比之下，`UnifiedSstvDecoder` 中为文件解码设计的 `find_sync_point_robust` 流程，经过了多次迭代，包含了更复杂的验证（如谐波检查、多点RANSAC验证等），远比我新增的简化版校正功能要强大。
+
+**结论**：“复用现有本地文件解码流程”的方案是正确的，因为它直接使用了我们代码库中最成熟、最可靠的解码引擎部分，而不是依赖一个新造的、有缺陷的轮子。
+
+---
+
+### **最终代码修改计划**
+
+
+#### **第一步：后端改造 —— 重构状态机与API**
+
+**目标**：修改后端逻辑，移除自动校正，增加手动校正的API入口，并复用文件解码流程。
+
+1.  **`src/stream_decoder.rs` (`StreamDecoder` 结构体)**
+    *   **修改 `StreamState` 枚举**：移除 `Corrected` 状态，新增 `AwaitingCorrection` 状态。
+    *   **修改 `process_decoding_realtime_state` 函数**：当解码完成所有行 (`self.current_line >= total_lines`) 时，不再转换到 `Completed`，而是转换到新的 `AwaitingCorrection` 状态。
+    *   **修改 `finalize_decoding` 函数**：此函数现在只用于用户中途点击“停止解码”按钮的场景。其逻辑应简化为：只填充剩余的黑色图像，然后立即将最终的（未校正的）图像发送给前端，并转换到 `AwaitingCorrection` 状态。
+    *   **移除 `line_history` 字段**：由于不再使用自定义的 `run_final_correction`，这个字段及其相关记录逻辑可以被完全删除。
+    *   **新增 `run_global_correction` 函数**：
+        *   接收 `&mut self`。
+        *   检查状态是否为 `AwaitingCorrection`。
+        *   创建一个新的 `UnifiedSstvDecoder` 实例，传入完整的 `self.audio_buffer` 和已知的 `self.current_mode`。
+        *   调用一个**新的**、专门用于此目的的函数，例如 `unified_decoder.decode_known_mode_from_buffer()`。
+        *   获取返回的高质量图像，通过 `CorrectionComplete` 状态回调发送给前端。
+        *   执行完成后，可以转换到一个新的最终状态，例如 `Finished`。
+
+2.  **`src/mode_decoders.rs` (`ModeDecoder` 结构体)**
+    *   **彻底删除 `run_final_correction`、`find_ransac_inliers` 和 `linear_regression` 这三个函数**。它们的逻辑将被 `UnifiedSstvDecoder` 的现有流程所取代。
+
+3.  **`src/unified_decoder.rs` (`UnifiedSstvDecoder` 结构体)**
+    *   **新增 `decode_known_mode_from_buffer` 函数**：
+        *   接收 `&mut self, mode: SstvMode`。
+        *   此函数将复用 `decode_auto` 中的核心逻辑，但**跳过** `identify_mode_and_initial_sync_params` 步骤。
+        *   直接使用传入的 `mode`，调用 `find_sync_point_robust` 寻找最佳起始点和行长。
+        *   处理您提到的“负起始点”问题：在获得 `first_line_pos` 后，如果其理论上的第0行位置（通过截距计算）为负，则应调整模型，从第1行开始解码。
+        *   调用 `decode_mid_stream`（或类似逻辑）完成整个缓冲区的解码。
+        *   返回最终的 `(SstvMode, Vec<u8>)`。
+
+4.  **`examples/server.rs` (WebSocket处理器)**
+    *   **修改 `handle_stream` 函数**：
+        *   在接收消息的循环中，增加对 `{"type":"runCorrection"}` 文本消息的处理。收到后，调用 `stream_api.run_global_correction()`。
+        *   修改 `stopRecording` 的逻辑：当客户端点击停止时，调用 `stream_api.stop()`，它现在只会结束实时解码并进入“等待校正”状态，而**不会**关闭WebSocket连接。
+        *   WebSocket的关闭现在主要由客户端点击“重置解码器”或直接关闭页面来触发。
+
+#### **第二步：前端改造 —— 实现新的用户交互界面**
+
+**目标**：修改前端UI和逻辑，以支持新的“解码 -> 等待 -> 手动校正 -> 重置”流程。
+
+1.  **`examples/elfRadio_SSTV_web_decoder/web/index.html`**
+    *   在“保存图像”按钮旁边，新增一个按钮，id为`correctionBtn`，文本为“全局校正”。初始状态为隐藏和禁用。
+
+2.  **`examples/elfRadio_SSTV_web_decoder/web/app.js`**
+    *   **修改 `initializeUIElements`**：添加对 `correctionBtn` 的引用。
+    *   **修改 `bindEventHandlers`**：为 `correctionBtn` 绑定点击事件，调用一个新的 `runGlobalCorrection` 函数。
+    *   **新增 `runGlobalCorrection` 函数**：
+        *   发送 `{"type":"runCorrection"}` 消息到WebSocket。
+        *   禁用“全局校正”按钮，并将文本改为“校正中...”。
+        *   在UI上显示状态“正在全局校正...”。
+    *   **重构 `handleStatusUpdate` 函数**：
+        *   当收到 `DecodingComplete` 状态时（现在代表实时解码完成），将状态文本更新为“解码完成，等待校正”。
+        *   **启用并显示** `correctionBtn` 按钮。
+        *   保持 `stopBtn` 为禁用状态。
+    *   **重构 `handleCorrectionComplete` 函数**：
+        *   收到校正后的最终图像后，更新Canvas。
+        *   将 `correctionBtn` 的文本改回“全局校正”并**禁用**它（因为校正已完成）。
+        *   更新状态文本为“校正完成”。
+    *   **修改 `resetDecoder` 函数**：
+        *   这是现在唯一能让解码器从“等待校正”或“校正完成”状态回到初始空闲状态的途径。
+        *   确保它能正确关闭WebSocket连接（如果还开着），并隐藏和禁用 `correctionBtn`。

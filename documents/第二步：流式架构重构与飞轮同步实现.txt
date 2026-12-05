@@ -1,0 +1,150 @@
+---
+
+### **第二步：流式架构重构与飞轮同步实现**
+
+#### **步骤1：定义新的流式解码器和状态机**
+
+我们将创建一个新的核心结构体`StreamingDecoder`。
+
+**代码实现 (可以创建一个新文件 `streaming_decoder.rs`):**
+
+```rust
+use crate::error::Result;
+use crate::sstv::{SstvMode, ModeSpec};
+use crate::vis_detector::VisDetectionResult;
+use crate::freq_analyzer::Pll;
+// ... 其他use
+
+enum StreamingState {
+    SearchingForVis,
+    InitialSyncing { 
+        vis_result: VisDetectionResult,
+        buffered_lines: usize, // 已缓冲的行数
+    },
+    DecodingLine {
+        current_line: u32,
+        // 下一行同步脉冲的预测位置
+        next_sync_prediction: usize, 
+    },
+    Finished,
+}
+
+pub struct StreamingDecoder {
+    state: StreamingState,
+    sample_rate: f64,
+    
+    // --- 核心组件 ---
+    vis_detector: VisDetector, // 经过Goertzel优化的
+    pll: Pll,
+    
+    // --- 音频缓冲区 ---
+    audio_buffer: Vec<f32>,
+    processed_samples: usize, // 已处理的样本指针
+
+    // --- 飞轮同步参数 ---
+    precise_line_duration: f64,
+    last_actual_sync_pos: usize,
+
+    // --- 模式规格 ---
+    spec: Option<ModeSpec>,
+
+    // --- 输出回调 ---
+    // 当一行解码完成时，通过这个回调函数将行数据发送出去
+    on_line_decoded: Box<dyn Fn(u32, &[u8])>,
+}
+```
+
+#### **步骤2：实现主处理循环和状态转移**
+
+`StreamingDecoder`需要一个主方法来接收新的音频数据。
+
+**代码实现 (`streaming_decoder.rs`):**
+
+```rust
+impl StreamingDecoder {
+    pub fn new<F>(sample_rate: u32, on_line_decoded: F) -> Self 
+    where F: Fn(u32, &[u8]) + 'static {
+        // ... 初始化所有字段
+    }
+
+    /// 主处理函数，送入新的音频块
+    pub fn process_chunk(&mut self, chunk: &[f32]) -> Result<()> {
+        self.audio_buffer.extend_from_slice(chunk);
+
+        loop {
+            // 根据当前状态决定是否需要更多数据
+            if !self.has_enough_data_for_current_state() {
+                break; // 数据不足，等待下一块
+            }
+
+            match self.state {
+                StreamingState::SearchingForVis => {
+                    // ... 调用vis_detector处理缓冲区
+                    // 如果找到VIS，获取vis_result，切换到InitialSyncing
+                },
+                StreamingState::InitialSyncing {..} => {
+                    // ... 调用find_sync_point_robust进行初始校准
+                    // 获取precise_line_duration和line_0_sync_point
+                    // 切换到DecodingLine(0)
+                },
+                StreamingState::DecodingLine { current_line, .. } => {
+                    // --- 这是解码单行的核心逻辑 ---
+                    // 1. 获取当前行像素网格
+                    // 2. 将对应音频段送入PLL，得到单行亮度数据
+                    // 3. 构建单行RGB数据
+                    // 4. 调用 self.on_line_decoded(current_line, &line_rgb_data)
+                    // 5. 预测下一行同步点，切换到PredictingNextSync
+                },
+                StreamingState::PredictingNextSync {..} => {
+                    // --- 飞轮同步逻辑 ---
+                    // 1. 预测: predicted_pos = last_actual_sync_pos + precise_line_duration
+                    // 2. 校正: 在predicted_pos附近小窗口内搜索
+                    // 3. 飞轮: 如果没找到，actual_pos = predicted_pos
+                    // 4. 更新last_actual_sync_pos，切换回DecodingLine(next_line)
+                },
+                StreamingState::Finished => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn has_enough_data_for_current_state(&self) -> bool {
+        // ... 根据不同状态判断缓冲区数据是否足够
+        true 
+    }
+}
+```
+
+**飞轮同步 (`PredictingNextSync`) 的具体实现：**
+这是流式解码鲁棒性的核心。
+
+```rust
+// 在StreamingDecoder::process_chunk的PredictingNextSync分支中
+// ...
+let predicted_pos = (self.last_actual_sync_pos as f64 + self.precise_line_duration).round() as usize;
+
+// 在预测点周围一个很小的窗口内搜索
+let search_window = (self.precise_line_duration * 0.1) as usize; // 10%容差
+let search_start = predicted_pos.saturating_sub(search_window / 2);
+let search_end = predicted_pos + search_window / 2;
+
+match self.find_sync_pulse(search_start..search_end, ...) {
+    Ok(found_pos) => {
+        // 校正成功
+        println!("[FLYWHEEL] Sync corrected. Prediction: {}, Actual: {}", predicted_pos, found_pos);
+        self.last_actual_sync_pos = found_pos;
+    },
+    Err(_) => {
+        // 飞轮效应：校正失败，信任预测
+        println!("[FLYWHEEL] Sync lost, using prediction: {}", predicted_pos);
+        self.last_actual_sync_pos = predicted_pos;
+    }
+}
+
+// 切换到下一行解码
+self.state = StreamingState::DecodingLine { 
+    current_line: next_line_num,
+    next_sync_prediction: self.last_actual_sync_pos + self.precise_line_duration as usize
+};
+// ...
+```

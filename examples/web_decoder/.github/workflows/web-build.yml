@@ -1,0 +1,61 @@
+name: Build Web Decoder
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths: [ 'examples/web_decoder/**' ]
+  pull_request:
+    branches: [ main ]
+    paths: [ 'examples/web_decoder/**' ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: wasm32-unknown-unknown
+        
+    - name: Install wasm-pack
+      run: |
+        curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+        
+    - name: Cache cargo registry
+      uses: actions/cache@v3
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+        
+    - name: Build web decoder
+      run: |
+        cd examples/web_decoder
+        chmod +x build.sh
+        ./build.sh
+        
+    - name: Upload build artifacts
+      uses: actions/upload-artifact@v3
+      with:
+        name: web-decoder-build
+        path: |
+          examples/web_decoder/web/
+          !examples/web_decoder/web/pkg/
+        retention-days: 30
+        
+    - name: Deploy to GitHub Pages (on main branch)
+      if: github.ref == 'refs/heads/main'
+      uses: peaceiris/actions-gh-pages@v3
+      with:
+        github_token: ${{ secrets.GITHUB_TOKEN }}
+        publish_dir: examples/web_decoder/web
+        destination_dir: web-decoder 

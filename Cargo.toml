@@ -1,0 +1,42 @@
+[package]
+name = "elfradio_sstv_decoder"
+version = "0.1.0"
+edition = "2021"
+authors = ["elfRadio VK7KSM"]
+description = "基于自适应锁相环PLL架构和Goertzel算法开发的超高性能《电台精灵》SSTV解码器（Rust库）"
+license = "MIT"
+repository = "https://github.com/elfradio/elfRadio-SSTV-Decoder"
+keywords = ["sstv", "audio", "modulation", "ham-radio", "image", "Goertzel", "PLL"]
+categories = ["multimedia::audio", "multimedia::images"]
+
+[dependencies]
+image = "0.25.6"
+hound = "3.5"
+rayon = "1.8"
+thiserror = "1.0"
+png = "0.17"
+wide = "0.7"
+num_cpus = "1.16"
+dashmap = "6.1.0"
+byteorder = "1.4"
+clap = { version = "4.5.40", features = ["derive"] }
+symphonia = { version = "0.5.4", features = ["all-codecs", "all-formats"] }
+rubato = "0.16.2"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+warp = "0.3.7"
+tokio = { version = "1.45.1", features = ["full"] }
+futures-util = "0.3.31"
+uuid = { version = "1.17.0", features = ["v4"] }
+lazy_static = "1.5.0"
+bytes = "1.10.1"
+chrono = { version = "0.4.41", features = ["serde"] }
+bytemuck = { version = "1.23.1", features = ["derive"] }
+tokio-util = { version = "0.7.15", features = ["codec"] }
+# hyper = { version = "1.6.0", features = ["full"] }
+rand = "0.8.5"
+
+
+
+
+

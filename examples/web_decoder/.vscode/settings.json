@@ -1,0 +1,32 @@
+{
+  "rust-analyzer.cargo.target": "wasm32-unknown-unknown",
+  "rust-analyzer.checkOnSave.allTargets": false,
+  "rust-analyzer.checkOnSave.command": "clippy",
+  "rust-analyzer.cargo.allFeatures": false,
+  "rust-analyzer.cargo.features": [],
+  "files.associations": {
+    "*.toml": "toml",
+    "*.wasm": "binary"
+  },
+  "files.exclude": {
+    "**/pkg": true,
+    "**/target": true,
+    "**/.git": true,
+    "**/.DS_Store": true,
+    "**/Thumbs.db": true
+  },
+  "search.exclude": {
+    "**/pkg": true,
+    "**/target": true
+  },
+  "emmet.includeLanguages": {
+    "rust": "html"
+  },
+  "cSpell.words": [
+    "wasm",
+    "bindgen",
+    "SSTV",
+    "elfradio",
+    "webassembly"
+  ]
+} 

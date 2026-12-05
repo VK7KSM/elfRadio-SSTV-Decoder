@@ -1,0 +1,113 @@
+
+---
+
+### **技术规格文档：引入“追溯性校正”机制，实现解码器自我修复**
+
+#### **1. 概述与目标**
+
+**1.1. 项目当前状态:**
+`elfRadio-SSTV-Decoder` 在经历了多轮迭代后，已成功实现“观测器-控制器”飞轮架构。该架构通过“长期记忆速度控制器”精确建模时钟漂移，并通过“死区相位控制器”有效滤除随机噪声，从而实现了**前所未有的图像平滑度**，在稳定信号下的解码质量已超越现有SSTV解码器。
+
+**1.2. 核心问题演进回顾:**
+1.  **初始问题:** 图像倾斜与抖动。
+2.  **解决方案:** 引入“三模式飞轮”，分离恢复、稳定、巡航三种工况。
+3.  **衍生问题:** 模式切换时参数跳变，导致振荡。
+4.  **解决方案:** 引入“长期记忆速度控制器”+“死区相位控制器”，分离速度控制与相位控制，根治了振荡，实现了绝对平滑。
+5.  **当前问题:** 在极高的稳定性下，暴露了架构的最终短板——系统无法从**突发的、剧烈的同步冲击**中瞬时恢复，导致图像出现永久性的“阶梯状”错位伪影。
+
+**1.3. 最终目标:**
+本次开发的最终目标是，为解码器引入**“后悔药”机制**。通过实现一个名为**“追溯性校正 (Retrospective Correction)”**的系统，使解码器具备**自我修复**能力。当遭遇严重同步冲击时，解码器将能够“回溯时间”，在后台修正已被错误渲染的图像行，从而在不牺牲实时性的前提下，达到与高质量离线解码完全一致的、无瑕疵的图像输出。
+
+---
+
+#### **2. 问题根源分析：前向纠错的固有上限**
+
+我们当前的飞轮架构，无论多么精密，其本质仍是一个**“前向纠错（Forward Correction）”**系统。这意味着它只能影响“未来”的解码行，而对“过去”已经犯下的错误无能为力。
+
+当一次剧烈的信号中断或干扰发生时，会导致一次相位误差远超容忍范围的“灾难性同步失败”。此时，飞轮的状态被严重污染。尽管它能依靠现有机制在后续几行中逐步恢复，但那几行被污染的、位置错误的图像已经被发送到前端，形成了用户看到的、不可逆的“阶梯状”错位。
+
+我们的“相位偏差补偿器”旨在解决**缓慢、持续的漂移**，对于这种**突发的、剧烈的冲击**无能为力。因此，我们需要一个全新的维度——时间回溯——来解决这个问题。
+
+---
+
+#### **3. 解决方案：“追溯性校正”架构**
+
+**3.1. 核心理念:**
+我们将利用解码器保留完整音频缓冲区的优势，将解码器从一个简单的“流水线”升级为一个拥有**短期记忆**和**事后编辑能力**的智能系统。当灾难发生时，系统将不再“将错就错”，而是会主动暂停、回滚、修复，然后继续前进。
+
+**3.2. 设计原则:**
+*   **最小化修改:** 所有新功能将模块化地添加到 `StreamDecoder` 和 `ModeDecoder` 中，不改变现有稳定逻辑的核心。
+*   **保留有效机制:** “长期记忆速度控制器”和“相位偏差补偿器”将被完整保留，它们与新机制互补，分别处理长期速度漂移和长期相位漂移。
+*   **前端协同:** 解决方案将包含对前端通信协议的扩展，需要前端配合实现“行的替换”而非“行的追加”。
+
+---
+
+#### **4. 详细开发需求**
+
+**4.1. 需求一：在 `StreamDecoder` 中建立“状态历史缓冲区”**
+
+*   **目标模块:** `stream_decoder.rs` -> `struct StreamDecoder`
+*   **修改内容:**
+    1.  **[新增结构体]** 定义一个 `LineStateSnapshot` 结构体，用于封装单行解码的关键历史信息。
+        ```rust
+        struct LineStateSnapshot {
+            line_number: u32,
+            flywheel_state: Flywheel, // 解码该行【之前】的飞轮状态快照
+            // decoded_pixels: Vec<u8>, // (可选优化) 缓存已解码的像素，以加快重绘速度
+        }
+        ```
+    2.  **[新增字段]** 在 `StreamDecoder` 结构体中，增加一个 `VecDeque<LineStateSnapshot>` 字段，作为环形历史缓冲区。
+        ```rust
+        // in struct StreamDecoder
+        state_history: VecDeque<LineStateSnapshot>,
+        ```
+    3.  **[修改逻辑]** 在 `process_decoding_realtime_state` 函数中，每次成功调用 `mode_decoder.process_line` **之前**，将当前的行号和 `mode_decoder.flywheel` 的克隆 `clone()` 存入一个新的快照，并 `push_back` 到 `state_history` 中。
+    4.  **[修改逻辑]** 保持 `state_history` 的长度固定（例如 `10`），如果超出则 `pop_front` 丢弃最旧的快照。
+
+**4.2. 需求二：在 `ModeDecoder` 中实现“冲击检测”**
+
+*   **目标模块:** `mode_decoders.rs` -> `ModeDecoder::process_line`
+*   **修改内容:**
+    1.  **[新增返回类型]** 创建一个新的枚举 `LineProcessingResult`，以替代 `Result<usize>`，用于向调用者传递更丰富的状态信息。
+        ```rust
+        pub enum LineProcessingResult {
+            Success { start_pos: usize },
+            DataInsufficient,
+            CatastrophicFailure { failed_line: usize, phase_error: usize },
+            FatalError(SstvError),
+        }
+        ```
+    2.  **[修改返回逻辑]** `ModeDecoder::process_line` 的函数签名将返回 `LineProcessingResult`。
+        *   原 `Ok(pos)` 变为 `LineProcessingResult::Success { start_pos: pos }`。
+        *   原 `Err(SstvError::EndOfFile)` 或 `InvalidData` 变为 `LineProcessingResult::DataInsufficient`。
+        *   原其他 `Err(e)` 变为 `LineProcessingResult::FatalError(e)`。
+    3.  **[新增检测逻辑]** 在 `process_line` 的 `REJECT` 分支 (`phase_error > jitter_tolerance`) 中，增加一个判断：如果 `phase_error` 超过一个更高的阈值（例如 `jitter_tolerance * 2.5`），则不再执行“保持预测”的逻辑，而是立即返回 `LineProcessingResult::CatastrophicFailure`，并附上当前行号和巨大的误差值。
+
+**4.3. 需求三：在 `StreamDecoder` 中编排“回滚与重绘”流程**
+
+*   **目标模块:** `stream_decoder.rs` -> `process_decoding_realtime_state`
+*   **修改内容:**
+    1.  **[修改主循环]** 主循环现在将匹配 `mode_decoder.process_line()` 返回的 `LineProcessingResult`。
+    2.  **[新增处理分支]** 当匹配到 `CatastrophicFailure` 时，触发“追溯性校正”流程：
+        a.  **日志记录:** 打印清晰的日志，宣告检测到冲击并开始自我修复。
+        b.  **状态回滚:** 从 `state_history` 中 `pop_back` 直到找到一个安全的回滚点（例如，事故行号 `- 3`）。获取该点的 `flywheel_state`。
+        c.  **静默重绘:**
+            i.  将回滚的 `flywheel_state` 设置回当前的 `self.mode_decoder`。
+            ii. **关键：** 创建一个 `Vec` 用于存储需要重绘的行数据：`let mut lines_to_rerender: Vec<(u32, Vec<u8>)> = Vec::new();`
+            iii. 从回滚点开始，循环到事故发生的那一行。在循环中，再次调用 `mode_decoder.process_line`，但传入一个特殊标志，强制其**完全信任飞wheel预测**（即忽略所有`find_sync_pulse`的结果）。
+            iv. 将每一行重绘得到的像素数据和行号存入 `lines_to_rerender`。
+        d.  **状态同步:** 确保主解码器的 `current_line` 和 `flywheel` 状态与重绘后的状态保持一致。
+        e.  **前端通信:**
+            i.  **[新增状态类型]** 在 `StreamStatus` 枚举中，增加一个新的变体：
+                ```rust
+                // in enum StreamStatus
+                LinesCorrected { corrected_lines: Vec<(u32, Vec<u8>)> },
+                ```
+            ii. 调用 `self.trigger_status_callback`，将包含所有重绘数据的 `LinesCorrected` 状态发送给前端。前端JavaScript需要实现相应的逻辑来接收这个消息并替换DOM中对应行的图像内容。
+
+**4.4. 需求四：保留现有稳定机制**
+
+*   **目标模块:** `mode_decoders.rs`
+*   **修改内容:**
+    1.  **[确认保留]** “相位偏差补偿器”（`phase_error_accumulator`）的逻辑应被完整保留。
+    2.  **[新增重置逻辑]** 在 `StreamDecoder` 的“追溯性校正”流程中，当执行状态回滚时，必须将 `mode_decoder.flywheel.phase_error_accumulator` 的值重置为 `0.0`，以开始一个新的、干净的长期偏差观察周期。

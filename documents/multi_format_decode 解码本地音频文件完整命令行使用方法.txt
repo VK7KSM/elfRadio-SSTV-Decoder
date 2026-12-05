@@ -1,0 +1,130 @@
+ `examples/multi_format_decode.rs` 的完整命令行使用方法：
+
+## 基本用法
+
+### 1. 单文件解码（最简单）
+```bash
+# 基本解码，输出到默认文件名 decoded.png
+cargo run --example multi_format_decode Scottie2_16000hz.wav
+
+# 指定输出文件名
+cargo run --example multi_format_decode Scottie2_16000hz.wav -o my_output.png
+```
+
+### 2. 启用质量检查
+```bash
+# 解码时检查音频质量并给出建议
+cargo run --example multi_format_decode --quality-check Scottie2_16000hz.wav
+```
+
+### 3. 性能基准测试模式
+```bash
+# 启用基准测试模式，显示详细性能报告
+cargo run --example multi_format_decode --benchmark Scottie2_16000hz.wav
+
+# 基准测试 + 并行检测
+cargo run --example multi_format_decode --benchmark --parallel Scottie2_16000hz.wav
+
+# 基准测试 + 综合测试套件
+cargo run --example multi_format_decode --benchmark --test-suite Scottie2_16000hz.wav
+
+# 基准测试 + 详细解码报告
+cargo run --example multi_format_decode --benchmark --detailed-report Scottie2_16000hz.wav
+```
+
+## 子命令模式
+
+### 4. 批量解码多个文件
+```bash
+# 批量解码多个文件到当前目录
+cargo run --example multi_format_decode batch file1.wav file2.wav file3.wav
+
+# 批量解码到指定目录
+cargo run --example multi_format_decode batch -o output_dir/ file1.wav file2.wav file3.wav
+
+# 批量解码 + 质量检查
+cargo run --example multi_format_decode batch --quality-check file1.wav file2.wav
+
+# 批量解码 + 详细报告
+cargo run --example multi_format_decode batch --detailed-report file1.wav file2.wav
+```
+
+### 5. 音频质量检查
+```bash
+# 仅检查音频质量，不进行解码
+cargo run --example multi_format_decode quality Scottie2_16000hz.wav
+```
+
+### 6. 格式转换（预留功能）
+```bash
+# 自动格式转换（当前回退到普通解码）
+cargo run --example multi_format_decode convert input.wav output.png
+```
+
+## 完整参数组合示例
+
+### 7. 高级用法组合
+```bash
+# 最完整的基准测试
+cargo run --example multi_format_decode --benchmark --parallel --test-suite --detailed-report --quality-check Scottie2_16000hz.wav -o benchmark_result.png
+
+# 带质量检查的详细解码
+cargo run --example multi_format_decode --quality-check --detailed-report MartinM1_16000hz.wav -o martin_output.png
+
+# 批量处理所有WAV文件
+cargo run --example multi_format_decode batch --quality-check --detailed-report -o decoded_images/ *.wav
+```
+
+## 获取帮助信息
+
+### 8. 显示帮助
+```bash
+# 显示完整的帮助信息和支持的SSTV模式
+cargo run --example multi_format_decode
+
+# 或者显示clap生成的帮助
+cargo run --example multi_format_decode --help
+
+# 查看子命令帮助
+cargo run --example multi_format_decode batch --help
+cargo run --example multi_format_decode quality --help
+cargo run --example multi_format_decode convert --help
+```
+
+## 参数说明
+
+### 全局参数
+- `<FILE>`: 输入的WAV文件路径
+- `-o, --output <FILE>`: 指定输出PNG文件路径
+- `--benchmark`: 启用性能基准测试模式
+- `--parallel`: 启用并行检测模式（需配合--benchmark）
+- `--test-suite`: 运行综合测试套件（需配合--benchmark）
+- `--detailed-report`: 生成详细解码报告
+- `--quality-check`: 启用音频质量检查
+
+### 批量解码参数
+- `<FILES>`: 多个输入WAV文件
+- `-o, --output-dir <DIR>`: 输出目录
+- `--quality-check`: 对每个文件进行质量检查
+- `--detailed-report`: 生成批量处理详细报告
+
+## 性能目标参考
+
+程序会自动根据输入文件的采样率设定性能目标：
+- **16kHz文件**: 目标解码时间 < 1秒
+- **44.1kHz文件**: 目标解码时间 < 2秒
+- **内存使用**: 目标峰值 < 50MB
+
+## 支持的SSTV模式
+
+程序支持自动检测以下SSTV模式：
+- VIS码 44: Martin M1 (320x256)
+- VIS码 40: Martin M2 (320x256)
+- VIS码 60: Scottie S1 (320x256)
+- VIS码 56: Scottie S2 (320x256)
+- VIS码 76: Scottie DX (320x256)
+- VIS码 8: Robot 36 (320x240)
+- VIS码 12: Robot 72 (320x240)
+- VIS码 95: PD 120 (640x496)
+
+cargo run --example multi_format_decode analyze <file.wav> 来分析文件中的SSTV模式
