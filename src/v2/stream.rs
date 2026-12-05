@@ -409,8 +409,15 @@ impl StreamDecoder {
         let nominal = r.nominal_end();
         let live_span = (r.t0, t_end.max(r.t0 + 0.1));
         // 整段解码的范围：往前多 20 秒（VIS、开头弱的几行），往后到标称结束再加 5 秒
-        let s1 = if why == EndReason::Lost { nominal.max(t_end) + 5.0 } else { t_end + 5.0 };
-        let span = (r.t0 - 20.0, s1);
+        let s1 = match why {
+            EndReason::Lost => nominal.max(t_end) + 5.0,
+            // 下一张图的 VIS 已经开始了，不往后多取
+            EndReason::NewImage => t_end + 0.2,
+            _ => t_end + 5.0,
+        };
+        // 往前不越过上一张图的结尾，免得整段解码把上一张的尾巴当成主角
+        let prev_end = self.claimed.iter().filter(|c| c.0 != r.img && c.2 <= r.t0 + 1.0).map(|c| c.2).fold(f64::MIN, f64::max);
+        let span = ((r.t0 - 20.0).max(prev_end), s1);
         match self.jobs.iter_mut().find(|j| j.img == r.img && !j.started) {
             Some(j) => { j.live_span.1 = live_span.1; j.span.1 = j.span.1.max(span.1); j.due = j.span.1; }
             None => self.jobs.push(Job { img: r.img, live_span, span, due: span.1, started: false }),
