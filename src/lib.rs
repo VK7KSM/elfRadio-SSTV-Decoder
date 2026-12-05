@@ -37,6 +37,7 @@ pub mod logger;
 pub mod stream_decoder;
 pub mod api;
 pub mod audio_converter;
+pub mod v2;
 
 // 重新导出主要类型
 pub use error::{SstvError, Result};

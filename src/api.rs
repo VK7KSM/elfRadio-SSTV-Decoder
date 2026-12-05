@@ -1094,6 +1094,7 @@ mod tests {
         
         let result = BatchDecodeResult {
             successful,
+            recognized: Vec::new(),
             failed,
             total_time_ms: 3000,
         };
