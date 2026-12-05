@@ -1,10 +1,12 @@
 //! 按拟合好的定时取像素、拼成 RGB 图。
 //!
-//! 每个像素取它那一小段时间里的平均频率（dsp::Demod::freq），等于按像素时长做匹配滤波。
+//! 每个像素取以它为中心的一小段时间里的平均频率（dsp::Demod::freq）。
+//! 窗口长度按这张图的噪声自适应：信号干净时就是一个像素长（最清晰），
+//! 噪声大时加长到几个像素（噪点少、略糊），噪声从同步脉冲（恒定 1200 Hz）里直接量。
 //! 收发时钟不一致时，行内各段按同样比例伸缩（Fit::scale）。
 
 use super::dsp::Demod;
-use super::modes::{Chan, Layout, SegKind, Spec};
+use super::modes::{Chan, Layout, Seg, SegKind, Spec};
 
 pub struct Image {
     pub width: u32,
@@ -22,12 +24,55 @@ fn lum(f: Option<f64>, df: f64) -> f64 {
     }
 }
 
+/// YUV → RGB，按 ITU-R BT.601 演播室幅度（Y 16–235、色差以 128 为中心），和 MMSSTV 编码时用的一致。
+/// ISS 等发射端大多用 MMSSTV，按全幅公式解会偏暗、偏淡。
 #[inline]
 fn yuv(y: f64, u: f64, v: f64) -> [u8; 3] {
-    let r = (100.0 * y + 140.0 * v - 17850.0) / 100.0;
-    let g = (100.0 * y - 71.0 * v - 33.0 * u + 13260.0) / 100.0;
-    let b = (100.0 * y + 178.0 * u - 22695.0) / 100.0;
+    let (y, u, v) = (1.164457 * (y - 16.0), u - 128.0, v - 128.0);
+    let r = y + 1.596128 * v;
+    let g = y - 0.813022 * v - 0.391786 * u;
+    let b = y + 2.017364 * u;
     [r.clamp(0.0, 255.0) as u8, g.clamp(0.0, 255.0) as u8, b.clamp(0.0, 255.0) as u8]
+}
+
+/// 候选窗口长度（像素数的倍数）
+const KS: [f64; 7] = [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0];
+/// 目标：像素噪声（灰度级）不超过这个值就不再加长窗口
+const TARGET_GRAY: f64 = 6.0;
+
+/// 用同步脉冲量噪声：在每个同步里按窗口 w 切成几段测频率，看偏离中值有多少（稳健标准差，Hz）
+fn sync_noise(dm: &Demod, segs: &[Seg], times: &[Option<f64>], sc: f64, w: f64) -> Option<f64> {
+    let sync = segs.iter().find(|s| matches!(s.kind, SegKind::Sync))?;
+    let (a0, a1) = ((sync.start_ms + 0.6) * sc / 1e3, (sync.start_ms + sync.len_ms - 0.6) * sc / 1e3);
+    if a1 - a0 < 2.0 * w { return None; }
+    let mut dev = Vec::new();
+    let stride = (times.len() / 120).max(1);
+    for t in times.iter().step_by(stride).flatten() {
+        let mut f: Vec<f64> = Vec::new();
+        let mut x = t + a0;
+        while x + w <= t + a1 { if let Some(v) = dm.freq(x, x + w) { f.push(v); } x += w; }
+        if f.len() < 2 { continue; }
+        let mut g = f.clone();
+        g.sort_by(|p, q| p.partial_cmp(q).unwrap());
+        let m = g[g.len() / 2];
+        dev.extend(f.iter().map(|v| (v - m).abs()));
+    }
+    if dev.len() < 20 { return None; }
+    dev.sort_by(|p, q| p.partial_cmp(q).unwrap());
+    Some(dev[dev.len() / 2] * 1.4826)
+}
+
+/// 给像素时长 px（秒）挑窗口：最短的、噪声不超过目标的那个
+fn pick_window(dm: &Demod, segs: &[Seg], times: &[Option<f64>], sc: f64, px: f64, kmax: f64) -> f64 {
+    let target_hz = TARGET_GRAY / 255.0 * 800.0;
+    for &k in KS.iter().filter(|&&k| k <= kmax) {
+        match sync_noise(dm, segs, times, sc, px * k) {
+            Some(s) if s <= target_hz => return px * k,
+            Some(_) => continue,
+            None => return px * k,
+        }
+    }
+    px * kmax
 }
 
 /// times[j]：第 j 个同步周期的同步起点（秒）；sc：行内时间缩放；
@@ -40,6 +85,22 @@ pub fn render(dm: &Demod, sp: &Spec, times: &[Option<f64>], sc: f64, df: f64, t_
     let segs = sp.segments();
     let syncs = sp.syncs() as i64;
 
+    // 每个通道的窗口长度：亮度最多 4 个像素，色度（人眼对它的细节不敏感）最多 4 个
+    let mut win: Vec<(Chan, f64)> = Vec::new();
+    for s in &segs {
+        if let SegKind::Img(c) = s.kind {
+            if win.iter().any(|x| x.0 == c) { continue; }
+            let px = sc * s.len_ms / 1e3 / w as f64;
+            win.push((c, pick_window(dm, &segs, times, sc, px, 4.0)));
+        }
+    }
+    if std::env::var("SSTV_V2_DEBUG").is_ok() {
+        let s: Vec<String> = win.iter().map(|(c, x)| {
+            let px = segs.iter().find(|s| matches!(s.kind, SegKind::Img(cc) if cc == *c)).map(|s| sc * s.len_ms / 1e3 / w as f64).unwrap_or(1.0);
+            format!("{:?} ×{:.2}", c, x / px)
+        }).collect();
+        eprintln!("  像素窗口：{}", s.join("，"));
+    }
     // 取一个通道的一行像素
     let chan = |t: f64, ch: Chan| -> Option<Vec<f64>> {
         let s = segs.iter().find(|s| matches!(s.kind, SegKind::Img(c) if c == ch))?;
@@ -47,7 +108,13 @@ pub fn render(dm: &Demod, sp: &Spec, times: &[Option<f64>], sc: f64, df: f64, t_
         let t_b = t_a + sc * s.len_ms / 1e3;
         if t_a < t_lo.max(0.0) || t_b > t_hi.min(dm.dur()) { return None; }
         let px = (t_b - t_a) / w as f64;
-        Some((0..w).map(|x| lum(dm.freq(t_a + px * x as f64, t_a + px * (x + 1) as f64), df)).collect())
+        let hw = win.iter().find(|x| x.0 == ch).map_or(px, |x| x.1) / 2.0;
+        Some((0..w).map(|x| {
+            let c = t_a + px * (x as f64 + 0.5);
+            // 窗口不越出本通道，免得把门廊、同步混进边上的像素
+            let (a, b) = ((c - hw).max(t_a), (c + hw).min(t_b));
+            lum(dm.freq(a, b), df)
+        }).collect())
     };
     let put = |rgb: &mut Vec<u8>, row: usize, x: usize, c: [u8; 3]| {
         let i = (row * w + x) * 3;
