@@ -1,8 +1,8 @@
 //! 按拟合好的定时取像素、拼成 RGB 图。
 //!
 //! 每个像素取以它为中心的一小段时间里的平均频率（dsp::Demod::freq）。
-//! 窗口长度按这张图的噪声自适应：信号干净时就是一个像素长（最清晰），
-//! 噪声大时加长到几个像素（噪点少、略糊），噪声从同步脉冲（恒定 1200 Hz）里直接量。
+//! 亮度（以及 RGB 模式的三色）窗口固定一个像素长，最清晰；
+//! 色度窗口按这张图的噪声自适应：噪声大时加长到几个像素，压住彩色噪点。噪声从同步脉冲（恒定 1200 Hz）里直接量。
 //! 收发时钟不一致时，行内各段按同样比例伸缩（Fit::scale）。
 
 use super::dsp::Demod;
@@ -17,7 +17,7 @@ pub struct Image {
 }
 
 #[inline]
-fn lum(f: Option<f64>, df: f64) -> f64 {
+pub(crate) fn lum(f: Option<f64>, df: f64) -> f64 {
     match f {
         Some(f) => ((f - df - 1500.0) / 800.0 * 255.0).clamp(0.0, 255.0),
         None => 0.0,
@@ -27,7 +27,7 @@ fn lum(f: Option<f64>, df: f64) -> f64 {
 /// YUV → RGB，按 ITU-R BT.601 演播室幅度（Y 16–235、色差以 128 为中心），和 MMSSTV 编码时用的一致。
 /// ISS 等发射端大多用 MMSSTV，按全幅公式解会偏暗、偏淡。
 #[inline]
-fn yuv(y: f64, u: f64, v: f64) -> [u8; 3] {
+pub(crate) fn yuv(y: f64, u: f64, v: f64) -> [u8; 3] {
     let (y, u, v) = (1.164457 * (y - 16.0), u - 128.0, v - 128.0);
     let r = y + 1.596128 * v;
     let g = y - 0.813022 * v - 0.391786 * u;
@@ -85,13 +85,16 @@ pub fn render(dm: &Demod, sp: &Spec, times: &[Option<f64>], sc: f64, df: f64, t_
     let segs = sp.segments();
     let syncs = sp.syncs() as i64;
 
-    // 每个通道的窗口长度：亮度最多 4 个像素，色度（人眼对它的细节不敏感）最多 4 个
+    // 每个通道的窗口长度
     let mut win: Vec<(Chan, f64)> = Vec::new();
     for s in &segs {
         if let SegKind::Img(c) = s.kind {
             if win.iter().any(|x| x.0 == c) { continue; }
             let px = sc * s.len_ms / 1e3 / w as f64;
-            win.push((c, pick_window(dm, &segs, times, sc, px, 4.0)));
+            // 亮度（含 RGB 模式的三色）固定 1 个像素，保住细节；只有色度按噪声加长窗口（人眼对颜色细节不敏感，
+            // 彩色噪点却很显眼）。2026-12-05 用户比较后觉得亮度也平滑的定稿比逐行预览糊
+            let chroma = matches!(c, Chan::U | Chan::V | Chan::C);
+            win.push((c, if chroma { pick_window(dm, &segs, times, sc, px, 4.0) } else { px }));
         }
     }
     if std::env::var("SSTV_V2_DEBUG").is_ok() {

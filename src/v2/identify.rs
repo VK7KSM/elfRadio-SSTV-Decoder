@@ -54,7 +54,7 @@ impl Fit {
     pub fn acceptable(&self) -> bool { self.score >= 0.3 || self.significant() }
 }
 
-fn width_ok(spec: &Spec, w: f64) -> bool {
+pub(crate) fn width_ok(spec: &Spec, w: f64) -> bool {
     (w - spec.sync_ms).abs() <= (0.35 * spec.sync_ms).max(1.8)
 }
 

@@ -25,8 +25,13 @@ pub struct Vis {
 }
 
 pub fn detect(dm: &Demod) -> Vec<Vis> {
+    detect_range(dm, dm.start(), dm.dur())
+}
+
+/// 只在 [t0, t1) 里找引导音（流式用）
+pub fn detect_range(dm: &Demod, t0: f64, t1: f64) -> Vec<Vis> {
     let step = 2e-3;
-    let f10 = dm.smoothed(step, 10e-3);
+    let f10 = dm.smoothed_range(step, 10e-3, t0, t1);
     let n = f10.len();
     let mut out: Vec<Vis> = Vec::new();
     // 找稳定的 1650–2150 Hz 单音，长度 ≥ 150 ms
@@ -43,11 +48,11 @@ pub fn detect(dm: &Demod) -> Vec<Vis> {
         let mut seg: Vec<f64> = f10[a..b].to_vec();
         seg.sort_by(|x, y| x.partial_cmp(y).unwrap());
         let df = seg[seg.len() / 2] - 1900.0;
-        let t_end = b as f64 * step;
+        let t_end = t0 + b as f64 * step;
         if std::env::var("SSTV_V2_DEBUG").is_ok() {
-            eprintln!("  引导音候选 {:.3}–{:.3}s 频率 {:.0}", a as f64 * step, t_end, df + 1900.0);
+            eprintln!("  引导音候选 {:.3}–{:.3}s 频率 {:.0}", t0 + a as f64 * step, t_end, df + 1900.0);
         }
-        if let Some(v) = decode_bits(dm, t_end, df, a as f64 * step) {
+        if let Some(v) = decode_bits(dm, t_end, df, t0 + a as f64 * step) {
             if !out.iter().any(|o| (o.t_start_bit - v.t_start_bit).abs() < 0.2) {
                 out.push(v);
             }

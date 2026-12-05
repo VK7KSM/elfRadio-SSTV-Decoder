@@ -24,31 +24,54 @@
 //! }
 //! ```
 
+#[cfg(feature = "v1")]
 pub mod events;
+#[cfg(feature = "v1")]
 pub mod sync_detector;
+#[cfg(feature = "v1")]
 pub mod sstv;
+#[cfg(feature = "v1")]
 pub mod audio;
+#[cfg(feature = "v1")]
 pub mod error;
+#[cfg(feature = "v1")]
 pub mod dsp_tools;
+#[cfg(feature = "v1")]
 pub mod vis_detector;
+#[cfg(feature = "v1")]
 pub mod mode_decoders;
+#[cfg(feature = "v1")]
 pub mod unified_decoder;
+#[cfg(feature = "v1")]
 pub mod logger;
+#[cfg(feature = "v1")]
 pub mod stream_decoder;
+#[cfg(feature = "v1")]
 pub mod api;
+#[cfg(feature = "v1")]
 pub mod audio_converter;
 pub mod v2;
 
 // 重新导出主要类型
+#[cfg(feature = "v1")]
 pub use error::{SstvError, Result};
+#[cfg(feature = "v1")]
 pub use sstv::{SstvMode, ModeSpec, get_vis_mode_name};
+#[cfg(feature = "v1")]
 pub use audio::{WavWriter, effects, load_wav_file};
+#[cfg(feature = "v1")]
 pub use dsp_tools::{Goertzel, Pll};
+#[cfg(feature = "v1")]
 pub use vis_detector::{VisDetector, VisDetectionResult};
+#[cfg(feature = "v1")]
 pub use mode_decoders::ModeDecoder;
+#[cfg(feature = "v1")]
 pub use unified_decoder::{UnifiedSstvDecoder, decode_sstv_wav_to_png, DecodingReport, SignalIntegrity, VisDetectionReport, SyncAnalysisReport, PerformanceReport, SignalQualityReport};
+#[cfg(feature = "v1")]
 pub use stream_decoder::{StreamDecoder, StreamState, StreamStatus, ProcessResult, StreamDecoderConfig};
+#[cfg(feature = "v1")]
 pub use api::{SstvStreamApi, SstvFileApi, StreamConfig, FileDecodeResult, AudioQuality, BatchDecodeResult, ModeAnalysisResult, DetectedMode, DetectionType, UserLineCallback, UserStatusCallback, UserProgressCallback};
+#[cfg(feature = "v1")]
 pub use audio_converter::AudioConverter;
 
 /// 库版本信息
@@ -68,6 +91,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 ///     eprintln!("处理SSTV文件时出错: {}", e);
 /// }
 /// ```
+#[cfg(feature = "v1")]
 pub fn decode_sstv_from_file<P1, P2>(
     wav_path: P1,
     output_path: P2,
@@ -95,6 +119,7 @@ where
 /// // let (f32_samples, sample_rate) = get_audio_samples();
 /// // decode_sstv_from_samples(&f32_samples, sample_rate, "output.png").unwrap();
 /// ```
+#[cfg(feature = "v1")]
 pub fn decode_sstv_from_samples<P>(
     samples: &[i16],
     sample_rate: u32,
@@ -125,6 +150,7 @@ where
 /// 
 /// # 返回
 /// 返回所有可识别的SSTV模式及其详细信息：(模式, 名称, 尺寸, VIS码, 是否支持解码)
+#[cfg(feature = "v1")]
 pub fn get_all_recognizable_modes() -> Vec<(SstvMode, &'static str, (u32, u32), u8, bool)> {
     SstvMode::all_recognizable_modes()
         .into_iter()
@@ -139,6 +165,7 @@ pub fn get_all_recognizable_modes() -> Vec<(SstvMode, &'static str, (u32, u32), 
 /// 
 /// # 返回
 /// 返回所有支持解码的SSTV模式及其详细信息：(模式, 名称, 尺寸, 传输时间)
+#[cfg(feature = "v1")]
 pub fn get_supported_modes() -> Vec<(SstvMode, &'static str, (u32, u32), f64)> {
     vec![
         (SstvMode::ScottieDx, "Scottie-DX", (320, 256), 269.6),
@@ -152,7 +179,7 @@ pub fn get_supported_modes() -> Vec<(SstvMode, &'static str, (u32, u32), f64)> {
     ]
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "v1"))]
 mod tests {
     use super::*;
 
@@ -175,9 +202,11 @@ mod tests {
     }
 }
 
+#[cfg(feature = "v1")]
 use std::path::Path;
 
 /// 将解码后的RGB数据保存为PNG文件
+#[cfg(feature = "v1")]
 pub fn save_image_to_png<P: AsRef<Path>>(rgb_data: &[u8], mode: SstvMode, path: P) -> Result<()> {
     let spec = mode.get_spec();
     let width = spec.img_width;

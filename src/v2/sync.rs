@@ -19,8 +19,13 @@ pub const STEP: f64 = 0.25e-3; // 扫描步长 0.25 ms
 const WIN: f64 = 1.5e-3;
 
 pub fn detect(dm: &Demod, df: f64) -> Vec<Pulse> {
+    detect_range(dm, df, dm.start(), dm.dur())
+}
+
+/// 只在 [t0, t1) 里找。流式时每次只看新来的一段（前面多带一点，免得切断脉冲）
+pub fn detect_range(dm: &Demod, df: f64, t0: f64, t1: f64) -> Vec<Pulse> {
     let thr = 1350.0 + df;
-    let fsm = dm.smoothed(STEP, WIN);
+    let fsm = dm.smoothed_range(STEP, WIN, t0, t1);
     let n = fsm.len();
     let below = |i: usize| fsm[i] > 0.0 && fsm[i] < thr;
     let mut out = Vec::new();
@@ -44,8 +49,8 @@ pub fn detect(dm: &Demod, df: f64) -> Vec<Pulse> {
             if (fq - fp).abs() < 1e-9 { return q as f64; }
             p as f64 + (thr - fp) / (fq - fp) * (q as f64 - p as f64)
         };
-        let ts = if a > 0 { edge(a - 1, a) } else { a as f64 } * STEP;
-        let te = if b + 1 < n { edge(b, b + 1) } else { b as f64 } * STEP;
+        let ts = t0 + if a > 0 { edge(a - 1, a) } else { a as f64 } * STEP;
+        let te = t0 + if b + 1 < n { edge(b, b + 1) } else { b as f64 } * STEP;
         let w = (te - ts) * 1e3;
         if !(2.5..=30.0).contains(&w) { continue; }
         let m = (w * 0.2).min(2.0) * 1e-3;

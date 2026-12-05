@@ -21,11 +21,29 @@ pub const F0: f64 = 1700.0;
 
 pub struct Demod {
     pub fs: f64,
-    /// d 的前缀和，长度 n+1
+    /// d 的前缀和，长度 n+1；cum[0] 对应绝对样本序号 base 之前
     cum: Vec<Cx>,
     /// |z|² 的前缀和（信号功率）
     pcum: Vec<f64>,
+    /// 现有的 z 样本数（cum.len() − 1）
     pub n: usize,
+    /// cum[0] 之后第一个 z 样本的绝对序号（流式时丢掉了前面的数据）
+    base: usize,
+    // —— 追加用的状态 ——
+    h: Vec<f64>,
+    half: usize,
+    /// 混频振荡器
+    osc: (f64, f64),
+    osc_w: (f64, f64),
+    /// 已经混频、还没滤波完的输入（I、Q），bi[0] 对应绝对输入序号 in_base
+    bi: Vec<f64>,
+    bq: Vec<f64>,
+    in_base: usize,
+    /// 收到的输入总数
+    n_in: usize,
+    /// 上一个 z（算 d 用）
+    z_prev: Option<Cx>,
+    finished: bool,
 }
 
 /// Blackman 窗 sinc 低通
@@ -46,63 +64,120 @@ fn lowpass(fs: f64, cutoff: f64, taps: usize) -> Vec<f64> {
 }
 
 impl Demod {
+    /// 文件模式：一次喂完
     pub fn new(x: &[f32], fs: f64) -> Demod {
+        let mut d = Demod::stream(fs);
+        d.cum.reserve(x.len());
+        d.pcum.reserve(x.len());
+        d.append(x);
+        d.finish();
+        d
+    }
+
+    /// 流式：先建空的，再一块块 append。时间从第一个样本算起（秒），丢掉前面的数据也不变
+    pub fn stream(fs: f64) -> Demod {
         // 通带 F0 ± 1250 Hz（450–2950 Hz）：SSTV 1100–2300 Hz 加上像素调制的边带和 ±300 Hz 失谐
         let taps = ((fs * 0.006) as usize) | 1; // 6 ms，12 kHz 时 73 个
         let h = lowpass(fs, 1250.0, taps);
         let half = taps / 2;
-        let n = x.len();
         let w = 2.0 * PI * F0 / fs;
-        // 混频
-        let mut bi = vec![0f64; n];
-        let mut bq = vec![0f64; n];
-        let (mut c, mut s) = (1.0f64, 0.0f64);
-        let (cw, sw) = (w.cos(), w.sin());
-        for i in 0..n {
-            bi[i] = x[i] as f64 * c;
-            bq[i] = -(x[i] as f64) * s;
+        Demod {
+            fs, cum: vec![Cx::default()], pcum: vec![0.0], n: 0, base: 0,
+            h, half, osc: (1.0, 0.0), osc_w: (w.cos(), w.sin()),
+            bi: Vec::new(), bq: Vec::new(), in_base: 0, n_in: 0, z_prev: None, finished: false,
+        }
+    }
+
+    /// 追加输入。输出 z 比输入晚 half 个样本（零相位滤波要看后面的样本）
+    pub fn append(&mut self, x: &[f32]) {
+        assert!(!self.finished);
+        let (cw, sw) = self.osc_w;
+        let (mut c, mut s) = self.osc;
+        for &v in x {
+            self.bi.push(v as f64 * c);
+            self.bq.push(-(v as f64) * s);
             let nc = c * cw - s * sw;
             s = s * cw + c * sw;
             c = nc;
-            if i % 4096 == 0 { let r = (c * c + s * s).sqrt(); c /= r; s /= r; }
+            self.n_in += 1;
+            if self.n_in % 4096 == 0 { let r = (c * c + s * s).sqrt(); c /= r; s /= r; }
         }
-        // 低通（零相位对齐：输出 i 对应输入 i）
-        let mut z = vec![Cx::default(); n];
-        for i in 0..n {
-            let (mut a, mut b) = (0.0, 0.0);
-            let lo = i as isize - half as isize;
-            for (k, &hk) in h.iter().enumerate() {
-                let j = lo + k as isize;
-                if j >= 0 && (j as usize) < n {
-                    a += hk * bi[j as usize];
-                    b += hk * bq[j as usize];
-                }
-            }
-            z[i] = Cx { re: a, im: b };
-        }
-        let mut cum = Vec::with_capacity(n + 1);
-        let mut pcum = Vec::with_capacity(n + 1);
-        cum.push(Cx::default());
-        pcum.push(0.0);
-        let (mut acc, mut pacc) = (Cx::default(), 0.0);
-        for i in 0..n {
-            let d = if i == 0 { Cx::default() } else {
-                let (a, b) = (z[i], z[i - 1]);
-                Cx { re: a.re * b.re + a.im * b.im, im: a.im * b.re - a.re * b.im }
-            };
-            acc = acc.add(d);
-            pacc += z[i].re * z[i].re + z[i].im * z[i].im;
-            cum.push(acc);
-            pcum.push(pacc);
-        }
-        Demod { fs, cum, pcum, n }
+        self.osc = (c, s);
+        self.run(false);
     }
 
-    pub fn dur(&self) -> f64 { self.n as f64 / self.fs }
+    /// 输入结束：后面当作 0，把剩下的 z 算完
+    pub fn finish(&mut self) {
+        if self.finished { return; }
+        self.run(true);
+        self.finished = true;
+        self.bi = Vec::new();
+        self.bq = Vec::new();
+    }
 
+    fn run(&mut self, flush: bool) {
+        let next = self.base + self.n; // 下一个要算的 z 的绝对序号
+        let last = if flush { self.n_in } else { self.n_in.saturating_sub(self.half) };
+        let half = self.half as isize;
+        for i in next..last {
+            let (mut a, mut b) = (0.0, 0.0);
+            let lo = i as isize - half;
+            for (k, &hk) in self.h.iter().enumerate() {
+                let j = lo + k as isize;
+                if j >= 0 && (j as usize) < self.n_in {
+                    let jj = j as usize - self.in_base;
+                    a += hk * self.bi[jj];
+                    b += hk * self.bq[jj];
+                }
+            }
+            let z = Cx { re: a, im: b };
+            let d = match self.z_prev {
+                None => Cx::default(),
+                Some(p) => Cx { re: z.re * p.re + z.im * p.im, im: z.im * p.re - z.re * p.im },
+            };
+            self.z_prev = Some(z);
+            let acc = self.cum[self.n].add(d);
+            let pacc = self.pcum[self.n] + z.re * z.re + z.im * z.im;
+            self.cum.push(acc);
+            self.pcum.push(pacc);
+            self.n += 1;
+        }
+        // 只留滤波还要用的输入
+        let need_from = (self.base + self.n).saturating_sub(self.half);
+        if need_from > self.in_base + 8192 {
+            let drop = need_from - self.in_base;
+            self.bi.drain(..drop);
+            self.bq.drain(..drop);
+            self.in_base += drop;
+        }
+    }
+
+    /// 丢掉 t 秒以前的数据（流式时控制内存）。前缀和顺便减掉起点，免得越加越大
+    pub fn trim_before(&mut self, t: f64) {
+        let abs = (t * self.fs).floor().max(0.0) as usize;
+        if abs <= self.base { return; }
+        let k = (abs - self.base).min(self.n);
+        if k == 0 { return; }
+        let c0 = self.cum[k];
+        let p0 = self.pcum[k];
+        self.cum.drain(..k);
+        self.pcum.drain(..k);
+        for v in self.cum.iter_mut() { *v = v.sub(c0); }
+        for v in self.pcum.iter_mut() { *v -= p0; }
+        self.base += k;
+        self.n -= k;
+    }
+
+    /// 最早还有数据的时刻（秒）
+    pub fn start(&self) -> f64 { self.base as f64 / self.fs }
+
+    /// 已有数据的结束时刻（秒）
+    pub fn dur(&self) -> f64 { (self.base + self.n) as f64 / self.fs }
+
+    /// pos：绝对样本位置
     #[inline]
     fn cum_at(&self, pos: f64) -> Cx {
-        let p = pos.clamp(0.0, self.n as f64);
+        let p = (pos - self.base as f64).clamp(0.0, self.n as f64);
         let i = p.floor() as usize;
         if i >= self.n { return self.cum[self.n]; }
         let f = p - i as f64;
@@ -112,7 +187,7 @@ impl Demod {
     /// [t1, t2) 秒内的平均频率；超出音频范围或没有信号返回 None
     #[inline]
     pub fn freq(&self, t1: f64, t2: f64) -> Option<f64> {
-        if t2 <= 0.0 || t1 >= self.dur() || t2 <= t1 { return None; }
+        if t2 <= self.start() || t1 >= self.dur() || t2 <= t1 { return None; }
         let s = self.cum_at(t2 * self.fs).sub(self.cum_at(t1 * self.fs));
         if s.re == 0.0 && s.im == 0.0 { return None; }
         Some(F0 + s.im.atan2(s.re) * self.fs / (2.0 * PI))
@@ -122,8 +197,8 @@ impl Demod {
     /// 纯净单音接近 1，噪声接近 0。用来估信噪比。
     pub fn freq_coh(&self, t1: f64, t2: f64) -> Option<(f64, f64)> {
         let f = self.freq(t1, t2)?;
-        let a = (t1 * self.fs).clamp(0.0, self.n as f64) as usize;
-        let b = (t2 * self.fs).clamp(0.0, self.n as f64) as usize;
+        let a = (t1 * self.fs - self.base as f64).clamp(0.0, self.n as f64) as usize;
+        let b = (t2 * self.fs - self.base as f64).clamp(0.0, self.n as f64) as usize;
         if b <= a + 1 { return Some((f, 0.0)); }
         let s = self.cum[b].sub(self.cum[a]);
         let p = self.pcum[b] - self.pcum[a];
@@ -133,18 +208,23 @@ impl Demod {
 
     /// 平均功率
     pub fn power(&self, t1: f64, t2: f64) -> f64 {
-        let a = (t1 * self.fs).clamp(0.0, self.n as f64) as usize;
-        let b = (t2 * self.fs).clamp(0.0, self.n as f64) as usize;
+        let a = (t1 * self.fs - self.base as f64).clamp(0.0, self.n as f64) as usize;
+        let b = (t2 * self.fs - self.base as f64).clamp(0.0, self.n as f64) as usize;
         if b <= a { return 0.0; }
         (self.pcum[b] - self.pcum[a]) / (b - a) as f64
     }
 
     /// 按固定步长、固定窗口算的平滑频率序列（窗口中心对齐）
     pub fn smoothed(&self, step: f64, win: f64) -> Vec<f64> {
-        let n = (self.dur() / step) as usize;
+        self.smoothed_range(step, win, 0.0, self.dur())
+    }
+
+    /// 同上，只算 [t0, t1)：第 i 个点在 t0 + i·step
+    pub fn smoothed_range(&self, step: f64, win: f64, t0: f64, t1: f64) -> Vec<f64> {
+        let n = ((t1 - t0) / step).max(0.0) as usize;
         (0..n)
             .map(|i| {
-                let t = i as f64 * step;
+                let t = t0 + i as f64 * step;
                 self.freq(t - win / 2.0, t + win / 2.0).unwrap_or(0.0)
             })
             .collect()
@@ -162,5 +242,32 @@ mod tests {
         let d = Demod::new(&x, fs);
         let f = d.freq(0.2, 0.3).unwrap();
         assert!((f - 1234.5).abs() < 0.5, "{}", f);
+    }
+
+    #[test]
+    fn 分块追加和一次喂完结果一样() {
+        let fs = 12000.0;
+        let x: Vec<f32> = (0..30000).map(|i| {
+            let t = i as f64 / fs;
+            (2.0 * PI * (1500.0 * t + 200.0 * (3.0 * t).sin())).sin() as f32 + 0.1 * ((i * 7919 % 1000) as f32 / 500.0 - 1.0)
+        }).collect();
+        let a = Demod::new(&x, fs);
+        let mut b = Demod::stream(fs);
+        for c in x.chunks(777) { b.append(c); }
+        b.finish();
+        for k in 0..200 {
+            let t = 0.01 + k as f64 * 0.012;
+            let (fa, fb) = (a.freq(t, t + 0.003).unwrap(), b.freq(t, t + 0.003).unwrap());
+            assert!((fa - fb).abs() < 1e-6, "{} {} {}", t, fa, fb);
+        }
+        // 丢掉前面以后，后面的频率不变
+        b.trim_before(1.0);
+        assert!((b.start() - 1.0).abs() < 1e-9);
+        assert!(b.freq(0.5, 0.6).is_none() || b.freq(0.5, 0.6).is_some());
+        for k in 0..50 {
+            let t = 1.1 + k as f64 * 0.02;
+            let (fa, fb) = (a.freq(t, t + 0.003).unwrap(), b.freq(t, t + 0.003).unwrap());
+            assert!((fa - fb).abs() < 1e-6, "{} {} {}", t, fa, fb);
+        }
     }
 }

@@ -7,6 +7,7 @@ pub mod dsp;
 pub mod identify;
 pub mod modes;
 pub mod render;
+pub mod stream;
 pub mod sync;
 pub mod vis;
 
@@ -42,7 +43,7 @@ pub const FS: u32 = 12000;
 /// 选频偏：HF 失谐常见 ±200 Hz。按 50 Hz 一档试门限，看哪一档找到的脉冲里，
 /// 「中心频率紧紧聚在 1200+频偏 附近」的最多。真正的同步脉冲频率很集中；
 /// 门限抬太高时混进来的暗色画面，频率是散的，不会被选中。
-fn choose_df(dm: &Demod) -> (f64, Vec<sync::Pulse>) {
+pub(crate) fn choose_df(dm: &Demod) -> (f64, Vec<sync::Pulse>) {
     let tight = |p: &[sync::Pulse], e: f64| p.iter()
         .filter(|x| (4.0..22.0).contains(&x.width_ms) && (x.freq - 1200.0 - e).abs() < 35.0).count();
     let mut best: (f64, Vec<sync::Pulse>, usize) = (0.0, Vec::new(), 0);
@@ -64,7 +65,7 @@ fn choose_df(dm: &Demod) -> (f64, Vec<sync::Pulse>) {
 }
 
 /// Scottie 的第一个同步在 G、B 之后：VIS 结束后先有一个起始同步（9 ms），再是分隔、G、分隔、B，然后才是第 0 行的同步
-fn first_sync_offset(sp: &Spec) -> f64 {
+pub(crate) fn first_sync_offset(sp: &Spec) -> f64 {
     if sp.layout == Layout::Scottie { (sp.sync_ms + 2.0 * sp.sep_ms + 2.0 * sp.chan_ms()) / 1e3 } else { 0.0 }
 }
 
