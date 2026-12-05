@@ -145,13 +145,13 @@ fn decode_segment(dm: &Demod, pulses: &[sync::Pulse], s0: f64, s1: f64, df: f64,
                         let sp = v.spec;
                         let a = v.t_image + first_sync_offset(sp);
                         (Fit { spec: sp, a, b: sp.line_ms / 1e3, k_min: 0, k_max: 0, inliers: 0, coverage: 0.0,
-                               purity: 0.0, structure: 0.0, score: 0.0, rms_ms: 0.0 }, true)
+                               purity: 0.0, structure: 0.0, score: 0.0, rms_ms: 0.0, in_span: 0 }, true)
                     }
                 }
             }
         }
         None => match ranked.first() {
-            Some(b) if b.score >= 0.3 => (b.clone(), false),
+            Some(b) if b.acceptable() => (b.clone(), false),
             _ => return,
         },
     };
@@ -211,6 +211,8 @@ fn decode_segment(dm: &Demod, pulses: &[sync::Pulse], s0: f64, s1: f64, df: f64,
         if dist(p) <= 1.5 * b || vis_ok { Some(tp) } else { None }
     }).collect();
     let (t_lo, t_hi) = match (via_vis, t_img) { (true, Some(t0)) => (t0 - 0.05, s1), _ => (s0, s1) };
+    // 出图用的频偏：用这张图每一行里已知频率的段重新测一次（比 VIS 或同步脉冲估的准，色度对频偏很敏感）
+    let df = if has_fit { refine_df(dm, sp, &times, fit.scale(), df) } else { df };
     let img = render::render(dm, sp, &times, fit.scale(), df, t_lo, t_hi);
     let rows = img.row_has_data.iter().filter(|&&x| x).count() as u32;
     if rows == 0 { return; }
@@ -235,22 +237,40 @@ fn decode_segment(dm: &Demod, pulses: &[sync::Pulse], s0: f64, s1: f64, df: f64,
 /// 就在剩下的同步里再拟合，周期相同、合起来不超过一张图、互相不重叠的算同一张图。
 fn find_pieces(dm: &Demod, fit: &Fit, pulses: &[sync::Pulse], lo: f64, hi: f64, df: f64, syncs: i64) -> Vec<Fit> {
     let b = fit.b;
+    let dbg = std::env::var("SSTV_V2_DEBUG").is_ok();
     let mut pieces: Vec<Fit> = vec![fit.clone()];
+    // 已经用过或者拒掉的段：它们的脉冲不再参加下一轮
+    let mut taken: Vec<Fit> = vec![fit.clone()];
     let mut rest: Vec<sync::Pulse> = pulses.iter().filter(|p| p.t >= lo && p.t < hi).copied().collect();
-    for _ in 0..8 {
-        rest.retain(|p| pieces.iter().all(|f| {
-            let k = ((p.t - f.a) / f.b).round();
-            let near = (p.t - (f.a + f.b * k)).abs() <= 1.2e-3;
-            let inside = p.t >= f.t(f.k_min) - f.b * 0.5 && p.t <= f.t(f.k_max) + f.b * 0.5;
-            !(near || inside)
-        }));
-        let f = match identify::fit_mode(dm, fit.spec, &rest, lo, hi, df) {
-            Some(f) if f.score >= 0.2 && (f.b / b - 1.0).abs() < 0.002 => f,
+    if dbg {
+        let w: Vec<&sync::Pulse> = rest.iter().filter(|p| (p.width_ms - fit.spec.sync_ms).abs() <= (0.35 * fit.spec.sync_ms).max(1.8)).collect();
+        let after = w.iter().filter(|p| p.t > fit.t(fit.k_max) + fit.b).count();
+        eprintln!("  范围内脉冲 {}，脉宽对得上 {}，其中在主段之后 {}", rest.len(), w.len(), after);
+    }
+    if dbg { eprintln!("  主段 {:.1}–{:.1}s 同步 {} k {}..{} 覆盖 {:.2}", fit.t(fit.k_min), fit.t(fit.k_max), fit.inliers, fit.k_min, fit.k_max, fit.coverage); }
+    for _ in 0..12 {
+        // 只排除落在已有段时间范围内的脉冲；范围外和主段同相位的（跳变后又跳回来的）要留着，能拼成新的一段
+        rest.retain(|p| taken.iter().all(|f| !(p.t >= f.t(f.k_min) - f.b * 0.5 && p.t <= f.t(f.k_max) + f.b * 0.5)));
+        let r = identify::fit_mode(dm, fit.spec, &rest, lo, hi, df);
+        if dbg {
+            match &r {
+                Some(f) => eprintln!("  找分段 {:.1}–{:.1}s：{} 个脉冲 → {:.1}–{:.1}s 同步 {} 分 {:.2} 周期比 {:.5}",
+                                     lo, hi, rest.len(), f.t(f.k_min), f.t(f.k_max), f.inliers, f.score, f.b / b),
+                None => eprintln!("  找分段 {:.1}–{:.1}s：{} 个脉冲 → 没有", lo, hi, rest.len()),
+            }
+        }
+        let f = match r {
+            Some(f) if (f.b / b - 1.0).abs() < 0.002 && f.score >= 0.2 => f,
+            Some(f) if (f.b / b - 1.0).abs() < 0.002 => { taken.push(f); continue; }
             _ => break,
         };
+        taken.push(f.clone());
         let s = pieces.iter().map(|p| p.t(p.k_min)).fold(f.t(f.k_min), f64::min);
         let e = pieces.iter().map(|p| p.t(p.k_max)).fold(f.t(f.k_max), f64::max);
-        if e - s > (syncs as f64 + 1.0) * b { break; }
+        if e - s > (syncs as f64 + 1.0) * b {
+            if dbg { eprintln!("  分段 {:.1}–{:.1}s 拒：合起来超过一张图", f.t(f.k_min), f.t(f.k_max)); }
+            continue;
+        }
         // 和最近的一段之间隔得远，而且中间那段能认出别的模式：说明夹着另一张图，不算同一张
         let (mut gap, mut g_lo, mut g_hi) = (f64::MAX, 0.0, 0.0);
         for p in &pieces {
@@ -261,9 +281,38 @@ fn find_pieces(dm: &Demod, fit: &Fit, pulses: &[sync::Pulse], lo: f64, hi: f64, 
         }
         if gap > 3.0 * b {
             let other = identify::rank(dm, pulses, g_lo + b * 0.5, g_hi - b * 0.5, df);
-            if other.first().map_or(false, |x| x.score >= 0.3 && x.spec.mode != fit.spec.mode) { break; }
+            if let Some(x) = other.first().filter(|x| x.score >= 0.3 && x.spec.mode != fit.spec.mode) {
+                if dbg { eprintln!("  分段 {:.1}–{:.1}s 拒：中间夹着 {}（分 {:.2}）", f.t(f.k_min), f.t(f.k_max), x.spec.name, x.score); }
+                continue;
+            }
         }
+        if dbg { eprintln!("  分段 {:.1}–{:.1}s 并入（{} 个同步，分 {:.2}）", f.t(f.k_min), f.t(f.k_max), f.inliers, f.score); }
         pieces.push(f);
     }
     pieces
+}
+
+/// 用每一行里已知频率的段（同步 1200 Hz、门廊和分隔音）测频偏，取中位数。
+/// 测不到足够的点就沿用原来的值。
+fn refine_df(dm: &Demod, sp: &Spec, times: &[Option<f64>], sc: f64, df: f64) -> f64 {
+    let segs = sp.segments();
+    let mut v = Vec::new();
+    let rows: Vec<f64> = times.iter().flatten().copied().collect();
+    let stride = (rows.len() / 120).max(1);
+    for &t in rows.iter().step_by(stride) {
+        for s in &segs {
+            let e = match s.kind { modes::SegKind::Sync => 1200.0, modes::SegKind::Tone(f) => f, _ => continue };
+            if s.len_ms < 1.0 { continue; }
+            let m = (s.len_ms * 0.2).min(1.0);
+            if let Some(f) = dm.freq(t + sc * (s.start_ms + m) / 1e3, t + sc * (s.start_ms + s.len_ms - m) / 1e3) {
+                let d = f - e;
+                if (d - df).abs() < 200.0 { v.push(d); }
+            }
+        }
+    }
+    if v.len() < 20 { return df; }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let r = v[v.len() / 2];
+    if std::env::var("SSTV_V2_DEBUG").is_ok() { eprintln!("  频偏细测：{:.0} → {:.0} Hz（{} 个点）", df, r, v.len()); }
+    r
 }

@@ -31,6 +31,8 @@ pub struct Fit {
     pub score: f64,
     /// 拟合残差（毫秒，均方根）
     pub rms_ms: f64,
+    /// 拟合范围内脉宽对得上的脉冲数
+    pub in_span: usize,
 }
 
 impl Fit {
@@ -39,6 +41,17 @@ impl Fit {
     pub fn skew_ppm(&self) -> f64 { (self.b * 1000.0 / self.spec.line_ms - 1.0) * 1e6 }
     /// 行内时间缩放（收发时钟不一致时，行内各段也按同样比例伸缩）
     pub fn scale(&self) -> f64 { self.b * 1000.0 / self.spec.line_ms }
+
+    /// 弱信号也认：分数低（漏了一半同步）但落在梳子上的同步远多于纯噪声碰巧能对上的数量，
+    /// 残差小、行内结构也对得上。噪声脉冲随机落进 ±0.6 ms 的概率是 1.2 / 周期(ms)，
+    /// 再乘 20 算上搜索周期和相位时多试的那些次数。
+    pub fn significant(&self) -> bool {
+        let chance = self.in_span as f64 * 1.2 / self.spec.line_ms * 20.0;
+        self.inliers >= 12 && self.inliers as f64 >= 3.0 * chance && self.rms_ms < 0.45 && self.structure >= 0.5
+    }
+
+    /// 能不能拿来出图
+    pub fn acceptable(&self) -> bool { self.score >= 0.3 || self.significant() }
 }
 
 fn width_ok(spec: &Spec, w: f64) -> bool {
@@ -138,7 +151,7 @@ pub fn fit_mode(dm: &Demod, spec: &'static Spec, pulses: &[Pulse], t0: f64, t1: 
     let span_hi = a + b * k_max as f64 + b / 2.0;
     let in_span = cand.iter().filter(|&&t| t >= span_lo && t < span_hi).count().max(1);
     let purity = (inliers as f64 / in_span as f64).min(1.0);
-    let mut fit = Fit { spec, a, b, k_min, k_max, inliers, coverage, purity, structure: 0.0, score: 0.0, rms_ms: rms };
+    let mut fit = Fit { spec, a, b, k_min, k_max, inliers, coverage, purity, structure: 0.0, score: 0.0, rms_ms: rms, in_span };
     fit.structure = structure(dm, &fit, df);
     fit.score = fit.coverage * fit.purity * fit.structure;
     Some(fit)
@@ -151,6 +164,7 @@ fn structure(dm: &Demod, fit: &Fit, df: f64) -> f64 {
     let nlines = (fit.k_max - fit.k_min + 1).max(1);
     let stride = (nlines / 80).max(1);
     let (mut wsum, mut ok) = (0.0, 0.0);
+    let mut sep36: Option<f64> = None;
     for s in &segs {
         let expect: Option<f64> = match s.kind {
             SegKind::Sync => Some(1200.0),
@@ -158,6 +172,8 @@ fn structure(dm: &Demod, fit: &Fit, df: f64) -> f64 {
             SegKind::Sep36 => None,
             SegKind::Img(_) => continue,
         };
+        // 短于 1 ms 的音（Martin 的 0.572 ms 门廊）比解调的时间分辨率还短，测不准，不拿来判断
+        if s.len_ms < 1.0 { continue; }
         let m = (s.len_ms * 0.25).min(1.0);
         let w = s.len_ms.min(10.0).max(1.0);
         let (mut n, mut good) = (0, 0);
@@ -179,9 +195,13 @@ fn structure(dm: &Demod, fit: &Fit, df: f64) -> f64 {
         if n > 0 {
             wsum += w;
             ok += w * good as f64 / n as f64;
+            if matches!(s.kind, SegKind::Sep36) { sep36 = Some(good as f64 / n as f64); }
         }
     }
-    if wsum > 0.0 { ok / wsum } else { 0.0 }
+    let mut r = if wsum > 0.0 { ok / wsum } else { 0.0 };
+    // Robot 36 独有的特征是奇偶行交替的分隔音（1500 / 2300 Hz）。没有它，多半是周期同为 150 ms 的黑白模式或别的信号
+    if let Some(x) = sep36 { if x < 0.35 { r *= 0.4; } }
+    r
 }
 
 /// 所有模式都试一遍，按分数排序
