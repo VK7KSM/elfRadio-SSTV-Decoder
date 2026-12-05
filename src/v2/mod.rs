@@ -71,10 +71,16 @@ pub(crate) fn first_sync_offset(sp: &Spec) -> f64 {
 
 /// 解一段 12 kHz 的音频（文件模式：一次喂完）
 pub fn decode(x: &[f32], fs: f64) -> Vec<Decoded> {
+    let prof = std::env::var("SSTV_V2_PROF").is_ok();
+    let t = std::time::Instant::now();
     let dm = Demod::new(x, fs);
+    let t_dm = t.elapsed().as_secs_f64();
     let dur = dm.dur();
     let viss = vis::detect(&dm);
+    let t_vis = t.elapsed().as_secs_f64();
     let (df_global, pulses_global) = choose_df(&dm);
+    let t_df = t.elapsed().as_secs_f64();
+    if prof { eprintln!("  [批量] {:.0} 秒：解调 {:.3} VIS {:.3} 频偏 {:.3}（同步 {} 个）", dur, t_dm, t_vis - t_dm, t_df - t_vis, pulses_global.len()); }
 
     // 按 VIS 切段：每个 VIS 的图像开始到下一个 VIS 的引导音
     let mut segs: Vec<(f64, f64, Option<vis::Vis>)> = Vec::new();
@@ -109,6 +115,7 @@ pub fn decode(x: &[f32], fs: f64) -> Vec<Decoded> {
             }
         }
     }
+    if prof { eprintln!("  [批量] 分段解码 {:.3}，合计 {:.3}", t.elapsed().as_secs_f64() - t_df, t.elapsed().as_secs_f64()); }
     out.sort_by(|a, b| a.t_start.partial_cmp(&b.t_start).unwrap());
     out
 }

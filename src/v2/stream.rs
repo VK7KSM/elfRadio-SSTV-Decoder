@@ -101,7 +101,7 @@ struct Job {
 
 enum JobKind { Final(ImgId, (f64, f64)), Scan(f64) }
 
-struct JobResult { kind: JobKind, t0: f64, out: Vec<Decoded> }
+struct JobResult { kind: JobKind, t0: f64, out: Vec<Decoded>, secs: f64 }
 
 pub struct StreamDecoder {
     dm: Demod,
@@ -127,7 +127,18 @@ pub struct StreamDecoder {
     claimed: Vec<(ImgId, f64, f64)>,
     /// 上一张图实时层结束的时刻：锁定只用这之后的同步，免得拿刚画完那张图的同步又锁一次
     last_end: f64,
+    /// 实时层最近一次看到「像图」的迹象：锁定时有可用的拟合、VIS、正在画的图。补漏只在最近 5 分钟有迹象时才跑
+    /// （2026-12-06：纯噪声每秒约 35 个假同步，原来「5 分钟 20 个同步」的门槛形同虚设，每分钟都把 5 分钟音频整段重解一遍）
+    last_hint: f64,
+    /// 频偏跟踪：每个候选频偏（−250…+250 Hz，步长 50）各自的同步脉冲，增量检测，只留最近 LOCK_WIN 秒
+    df_cand: Vec<(f64, Vec<sync::Pulse>)>,
+    df_scanned: f64,
+    /// 各部分累计用时（秒）：见 PROF_NAMES
+    pub prof: [f64; 8],
 }
+
+/// prof 各项的名字
+pub const PROF_NAMES: [&str; 8] = ["解调", "同步", "VIS", "频偏", "锁定", "画行", "定稿", "补漏"];
 
 impl Default for StreamDecoder {
     fn default() -> Self { Self::new() }
@@ -157,6 +168,10 @@ impl StreamDecoder {
             threads: Vec::new(),
             claimed: Vec::new(),
             last_end: f64::MIN,
+            last_hint: f64::MIN,
+            df_cand: (0..=10).map(|i| (-250.0 + 50.0 * i as f64, Vec::new())).collect(),
+            df_scanned: 0.0,
+            prof: [0.0; 8],
         }
     }
 
@@ -177,7 +192,9 @@ impl StreamDecoder {
             self.raw.drain(..d);
             self.raw_base += d;
         }
+        let t = std::time::Instant::now();
         self.dm.append(x);
+        self.prof[0] += t.elapsed().as_secs_f64();
         let mut ev = Vec::new();
         self.step(&mut ev, false);
         self.poll(&mut ev, false);
@@ -209,15 +226,20 @@ impl StreamDecoder {
         let from = (self.scanned - 0.075).max(self.dm.start());
         let lim = if last { now } else { now - 0.003 };
         let lt = self.pulses.last().map_or(f64::MIN, |p| p.t);
+        let t = std::time::Instant::now();
         for p in sync::detect_range(&self.dm, self.df, from, now) {
             if p.t > lt + 0.002 && p.t + p.width_ms / 1e3 < lim { self.pulses.push(p); }
         }
+        self.prof[1] += t.elapsed().as_secs_f64();
         self.scanned = now;
         // 2. VIS（每 0.2 秒看一次最近 1.5 秒）
         if now - self.vis_scanned >= 0.2 || last {
             let w0 = (self.vis_scanned - 1.5).max(self.dm.start());
             self.vis_scanned = now;
-            for v in vis::detect_range(&self.dm, w0, now) {
+            let t = std::time::Instant::now();
+            let found = vis::detect_range(&self.dm, w0, now);
+            self.prof[2] += t.elapsed().as_secs_f64();
+            for v in found {
                 if self.seen_vis.iter().any(|&t| (t - v.t_start_bit).abs() < 0.2) { continue; }
                 self.seen_vis.push(v.t_start_bit);
                 self.on_vis(v, ev);
@@ -227,17 +249,24 @@ impl StreamDecoder {
         // 3. 空闲时跟踪频偏
         if self.rx.is_none() && now - self.last_df_check >= 3.0 {
             self.last_df_check = now;
-            if let Some(df) = choose_df_range(&self.dm, now - LOCK_WIN, now) {
+            let t = std::time::Instant::now();
+            if let Some(df) = self.track_df(now) {
                 if (df - self.df).abs() > 25.0 { self.set_df(df, now); }
             }
+            self.prof[3] += t.elapsed().as_secs_f64();
         }
         // 4. 空闲时试着锁定（没有 VIS 的图）
         if self.rx.is_none() && (now - self.last_lock_try >= 0.5 || last) {
             self.last_lock_try = now;
+            let t = std::time::Instant::now();
             self.try_lock(now, ev);
+            self.prof[4] += t.elapsed().as_secs_f64();
         }
         // 5. 画行
+        if self.rx.is_some() { self.last_hint = now; }
+        let t = std::time::Instant::now();
         self.draw(now, ev);
+        self.prof[5] += t.elapsed().as_secs_f64();
         // 6. 控制内存
         let keep_from = match &self.rx {
             Some(r) => (r.a - 2.0 * r.b - 1.0).min(now - DM_KEEP),
@@ -265,6 +294,7 @@ impl StreamDecoder {
     }
 
     fn on_vis(&mut self, v: vis::Vis, ev: &mut Vec<Event>) {
+        self.last_hint = self.dm.dur();
         if let Some(r) = self.rx.take() { self.end_rx(r, v.t_leader, EndReason::NewImage, ev); }
         self.paused = None;
         let now = self.dm.dur();
@@ -287,6 +317,7 @@ impl StreamDecoder {
         if now - w0 < 1.0 { return; }
         if self.pulses.iter().filter(|p| p.t >= w0).count() < LOCK_MIN_SYNCS { return; }
         let ranked = identify::rank(&self.dm, &self.pulses, w0, now, self.df);
+        if ranked.iter().any(|f| f.acceptable()) { self.last_hint = now; }
         let Some(f) = ranked.into_iter().find(|f| f.acceptable() && f.inliers >= LOCK_MIN_SYNCS
                                                      && f.t(f.k_max) > now - 2.5 * f.b) else { return };
         // 刚结束的那张图（信号衰落时停下的），在它的标称时长内又锁上了同一个模式：算同一张图，按时间换算行号接着画
@@ -441,8 +472,9 @@ impl StreamDecoder {
         let tx = self.tx.clone();
         self.threads.retain(|h| !h.is_finished());
         self.threads.push(std::thread::spawn(move || {
+            let t = std::time::Instant::now();
             let out = if x.len() > FS as usize { super::decode(&x, FS as f64) } else { Vec::new() };
-            let _ = tx.send(JobResult { kind, t0: s0, out });
+            let _ = tx.send(JobResult { kind, t0: s0, out, secs: t.elapsed().as_secs_f64() });
         }));
     }
 
@@ -464,6 +496,7 @@ impl StreamDecoder {
         let df = self.df;
         let n = self.pulses.iter().filter(|p| p.t >= w0 && (4.0..22.0).contains(&p.width_ms) && (p.freq - 1200.0 - df).abs() < 80.0).count();
         if n < 20 && !force { return; }
+        if !force && self.last_hint < w0 && std::env::var("SSTV_V2_SCAN_ALL").is_err() { return; }
         if n < 6 { return; }
         self.spawn(JobKind::Scan(now), w0, now);
     }
@@ -479,6 +512,7 @@ impl StreamDecoder {
     fn overlap(a: (f64, f64), b: (f64, f64)) -> f64 { (a.1.min(b.1) - a.0.max(b.0)).max(0.0) }
 
     fn on_result(&mut self, res: JobResult, ev: &mut Vec<Event>) {
+        self.prof[if matches!(res.kind, JobKind::Final(..)) { 6 } else { 7 }] += res.secs;
         let shift = |d: &mut Decoded| { d.t_start += res.t0; d.t_end += res.t0; };
         match res.kind {
             JobKind::Final(img, live) => {
@@ -606,6 +640,37 @@ fn render_sync(dm: &Demod, r: &mut Rx, j: i64) -> Vec<(u32, Vec<u8>)> {
 }
 
 /// 一段时间里的频偏：和整段解码的 choose_df 同样的办法，只看 [t0, t1)。紧凑的同步不到 6 个返回 None
+/// choose_df_range 的增量版：每个候选频偏只检测新来的那段（往前多看 75 ms 接上被切断的脉冲），
+/// 结果和每次把整个 12 秒窗口重新检测一遍一样，计算量约为原来的 1/4（2026-12-06）
+impl StreamDecoder {
+    fn track_df(&mut self, now: f64) -> Option<f64> {
+        let w0 = (now - LOCK_WIN).max(self.dm.start());
+        let from = (self.df_scanned - 0.075).max(w0);
+        let lim = now - 0.003;
+        for (c, ps) in self.df_cand.iter_mut() {
+            let lt = ps.last().map_or(f64::MIN, |p| p.t);
+            for p in sync::detect_range(&self.dm, *c, from, now) {
+                if p.t > lt + 0.002 && p.t + p.width_ms / 1e3 < lim { ps.push(p); }
+            }
+            ps.retain(|p| p.t >= w0);
+        }
+        self.df_scanned = lim;
+        let tight = |p: &[sync::Pulse], e: f64| p.iter()
+            .filter(|x| (4.0..22.0).contains(&x.width_ms) && (x.freq - 1200.0 - e).abs() < 35.0).count();
+        let mut best: (f64, usize) = (0.0, 0);
+        for (c, ps) in &self.df_cand {
+            if let Some(e) = sync::estimate_offset(ps) {
+                if (e - c).abs() <= 40.0 {
+                    let n = tight(ps, e);
+                    if n > best.1 { best = (e, n); }
+                }
+            }
+        }
+        if best.1 >= 6 { Some(best.0) } else { None }
+    }
+}
+
+#[allow(dead_code)]
 fn choose_df_range(dm: &Demod, t0: f64, t1: f64) -> Option<f64> {
     let t0 = t0.max(dm.start());
     let tight = |p: &[sync::Pulse], e: f64| p.iter()
