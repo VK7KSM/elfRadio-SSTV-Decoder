@@ -75,6 +75,16 @@ fn pick_window(dm: &Demod, segs: &[Seg], times: &[Option<f64>], sc: f64, px: f64
     px * kmax
 }
 
+/// 亮度窗口：1 个像素的噪声（灰度级）不超过 LUMA_NOISY 就用 1 个像素（信号强时保住锐度）；
+/// 超过了再按噪声加长，最多 2.5 个像素
+const LUMA_NOISY: f64 = 20.0;
+fn luma_window(dm: &Demod, segs: &[Seg], times: &[Option<f64>], sc: f64, px: f64) -> f64 {
+    match sync_noise(dm, segs, times, sc, px) {
+        Some(s) if s > LUMA_NOISY / 255.0 * 800.0 => pick_window(dm, segs, times, sc, px, 2.5),
+        _ => px,
+    }
+}
+
 /// times[j]：第 j 个同步周期的同步起点（秒）；sc：行内时间缩放；
 /// [t_lo, t_hi) 之外的数据不用（属于别的图或者没有信号）
 pub fn render(dm: &Demod, sp: &Spec, times: &[Option<f64>], sc: f64, df: f64, t_lo: f64, t_hi: f64) -> Image {
@@ -94,7 +104,10 @@ pub fn render(dm: &Demod, sp: &Spec, times: &[Option<f64>], sc: f64, df: f64, t_
             // 亮度（含 RGB 模式的三色）固定 1 个像素，保住细节；只有色度按噪声加长窗口（人眼对颜色细节不敏感，
             // 彩色噪点却很显眼）。2026-12-05 用户比较后觉得亮度也平滑的定稿比逐行预览糊
             let chroma = matches!(c, Chan::U | Chan::V | Chan::C);
-            win.push((c, if chroma { pick_window(dm, &segs, times, sc, px, 4.0) } else { px }));
+            // 亮度在信号强时固定 1 个像素；弱信号（1 个像素的噪声超过 LUMA_NOISY 灰度级）时也按噪声加长，
+            // 最多 2.5 个像素：弱信号的定稿原来满是噪点，比边收边画的预览还难看（2026-12-06）
+            let w = if chroma { pick_window(dm, &segs, times, sc, px, 4.0) } else { luma_window(dm, &segs, times, sc, px) };
+            win.push((c, w));
         }
     }
     if std::env::var("SSTV_V2_DEBUG").is_ok() {

@@ -7,6 +7,7 @@ pub mod dsp;
 pub mod identify;
 pub mod modes;
 pub mod render;
+pub mod soft;
 pub mod stream;
 pub mod sync;
 pub mod vis;
@@ -74,6 +75,7 @@ pub fn decode(x: &[f32], fs: f64) -> Vec<Decoded> {
     let prof = std::env::var("SSTV_V2_PROF").is_ok();
     let t = std::time::Instant::now();
     let dm = Demod::new(x, fs);
+    let bands = Bands::new(x, fs);
     let t_dm = t.elapsed().as_secs_f64();
     let dur = dm.dur();
     let viss = vis::detect(&dm);
@@ -98,16 +100,16 @@ pub fn decode(x: &[f32], fs: f64) -> Vec<Decoded> {
             Some(v) => {
                 let (df, pulses) = if (v.df - df_global).abs() > 60.0 { (v.df, sync::detect(&dm, v.df)) }
                                    else { (df_global, pulses_global.clone()) };
-                decode_segment(&dm, &pulses, s0, s1, df, Some(v), &mut out, 0);
+                decode_segment(&dm, &bands, &pulses, s0, s1, df, Some(v), &mut out, 0);
             }
             None => {
                 // 没有 VIS：频偏可能被噪声带偏，同时按估出的频偏和 0 Hz 各解一遍，取总分高的
                 let mut a = Vec::new();
-                decode_segment(&dm, &pulses_global, s0, s1, df_global, None, &mut a, 0);
+                decode_segment(&dm, &bands, &pulses_global, s0, s1, df_global, None, &mut a, 0);
                 if df_global.abs() > 40.0 {
                     let p0 = sync::detect(&dm, 0.0);
                     let mut b = Vec::new();
-                    decode_segment(&dm, &p0, s0, s1, 0.0, None, &mut b, 0);
+                    decode_segment(&dm, &bands, &p0, s0, s1, 0.0, None, &mut b, 0);
                     let worth = |v: &Vec<Decoded>| v.iter().map(|d| d.score * d.rows as f64).sum::<f64>();
                     if worth(&b) > worth(&a) { a = b; }
                 }
@@ -120,10 +122,12 @@ pub fn decode(x: &[f32], fs: f64) -> Vec<Decoded> {
     out
 }
 
-fn decode_segment(dm: &Demod, pulses: &[sync::Pulse], s0: f64, s1: f64, df: f64,
+fn decode_segment(dm: &Demod, bands: &Bands, pulses: &[sync::Pulse], s0: f64, s1: f64, df: f64,
                   v: Option<vis::Vis>, out: &mut Vec<Decoded>, depth: u32) {
     if depth > 4 || s1 - s0 < 1.0 { return; }
     let ranked = identify::rank(dm, pulses, s0, s1, df);
+    // 软同步（见 soft.rs）：弱信号时补上逐个脉冲判决漏掉的同步，用于找图和逐行定时
+    let soft = soft::Soft::new(dm, df, s0, s1);
     if std::env::var("SSTV_V2_DEBUG").is_ok() {
         let np = pulses.iter().filter(|p| p.t >= s0 && p.t < s1).count();
         eprintln!("段 {:.1}–{:.1}s 脉冲 {} 频偏 {:.0} VIS {:?}", s0, s1, np, df, v.map(|v| v.spec.name));
@@ -160,9 +164,19 @@ fn decode_segment(dm: &Demod, pulses: &[sync::Pulse], s0: f64, s1: f64, df: f64,
         }
         None => match ranked.first() {
             Some(b) if b.acceptable() => (b.clone(), false),
+            // 逐个脉冲拟合不出可用的结果：用前几个候选模式做种子，全图叠加软同步再找一次。
+            // 只在最外层的整段上做：递归进来的是解出一张图后剩下的边角，多半是同一张图没对上的部分，
+            // 单独成图会把一张图切成两张（iss_pd120_satnogs_585886）
+            _ if depth == 0 => match soft_fit(bands, &soft, &ranked, s0, s1) {
+                Some(f) => (f, false),
+                None => return,
+            },
             _ => return,
         },
     };
+    // 逐个脉冲拟合出的周期和相位只靠认出来的那些脉冲，弱信号时不准，一百多行累积下来会错开；
+    // 在拟合附近（前后各一张图的范围）叠加软同步重找一次，显著而且和原拟合一致就用叠加的结果
+    let fit = refine_soft(&soft, fit, s0, s1);
     let sp = fit.spec;
     let syncs = sp.syncs() as i64;
     let b = fit.b;
@@ -203,21 +217,47 @@ fn decode_segment(dm: &Demod, pulses: &[sync::Pulse], s0: f64, s1: f64, df: f64,
             if n < syncs && begins_at_start { k_last - syncs + 1 } else { k_first }
         }
     };
-    // 每一行用离它最近的那一段定时；离所有段都超过 1.5 行的不画（没有信号）。
-    // 有 VIS 时，VIS 之后到最后一段之间的行都画（开头几行同步弱也能出图）
+    // 每一行先按离它最近的那一段定时（录音中间有时间跳变时各段相位不同），
+    // 再用前后 8 行的软同步一起微调 ±2 ms（吸收缓慢漂移），最后看这一行有没有图像音调决定画不画。
+    // 原来是「离所有段超过 1.5 行就不画」：弱信号时大部分同步认不出来，有图的行也被跳过，定稿满是黑条（2026-12-06）
     let last_end = pieces.iter().map(|p| end_of(p)).fold(f64::MIN, f64::max);
-    let times: Vec<Option<f64>> = (0..syncs).map(|j| {
+    let base_t: Vec<f64> = (0..syncs).map(|j| {
         let t = fit.t(k0 + j);
-        if !has_fit { return Some(t); }
+        if !has_fit { return t; }
         let dist = |p: &Fit| {
             let (a, e) = (start_of(p) - b * 0.5, end_of(p) + b * 0.5);
             if t < a { a - t } else if t > e { t - e } else { 0.0 }
         };
         let p = pieces.iter().min_by(|x, y| dist(x).partial_cmp(&dist(y)).unwrap()).unwrap();
-        let tp = p.a + p.b * ((t - p.a) / p.b).round();
-        let vis_ok = via_vis && t <= last_end + 1.5 * b;
-        if dist(p) <= 1.5 * b || vis_ok { Some(tp) } else { None }
+        p.a + p.b * ((t - p.a) / p.b).round()
     }).collect();
+    let tof = |i: i64| -> f64 {
+        if i < 0 { base_t[0] + i as f64 * b } else if i >= syncs { base_t[(syncs - 1) as usize] + (i - syncs + 1) as f64 * b } else { base_t[i as usize] }
+    };
+    let sw = sp.sync_ms / 1e3;
+    let raw: Vec<Option<f64>> = (0..syncs).map(|j| {
+        if std::env::var("SSTV_V2_NOLOCAL").is_ok() { return None; }
+        let (o, c) = soft::local(&soft, sw, &tof, j, 8, 2e-3);
+        if c >= LOCAL_MIN { Some(o) } else { None }
+    }).collect();
+    let offs = smooth_offsets(&raw);
+    let dbg_rows = std::env::var("SSTV_V2_ROWS").is_ok();
+    let tj: Vec<f64> = (0..syncs).map(|j| tof(j) + offs[j as usize]).collect();
+    let mut ok: Vec<bool> = tj.iter().enumerate().map(|(j, &t)| {
+        let snr = bands.snr_db(t, t + b);
+        if dbg_rows { eprintln!("  行 {:3} t {:.5} 偏移 {:+.2}ms 图像带 {:+.1}dB{}", j, t, offs[j] * 1e3, snr, if raw[j].is_some() { "" } else { "（未微调）" }); }
+        snr >= ROW_SNR_MIN
+    }).collect();
+    // 夹在有图的行中间、不到 SHORT_FADE 行的短暂衰落照画（噪点多一点，但图是连续的）；
+    // 只有连续 SHORT_FADE 行以上都没信号（断档、信号消失）才留黑
+    let mut j = 0;
+    while j < ok.len() {
+        if ok[j] { j += 1; continue; }
+        let s = j;
+        while j < ok.len() && !ok[j] { j += 1; }
+        if s > 0 && j < ok.len() && j - s < SHORT_FADE { for k in s..j { ok[k] = true; } }
+    }
+    let times: Vec<Option<f64>> = tj.iter().zip(&ok).map(|(&t, &o)| if o { Some(t) } else { None }).collect();
     let (t_lo, t_hi) = match (via_vis, t_img) { (true, Some(t0)) => (t0 - 0.05, s1), _ => (s0, s1) };
     // 出图用的频偏：用这张图每一行里已知频率的段重新测一次（比 VIS 或同步脉冲估的准，色度对频偏很敏感）
     let df = if has_fit { refine_df(dm, sp, &times, fit.scale(), df) } else { df };
@@ -236,8 +276,150 @@ fn decode_segment(dm: &Demod, pulses: &[sync::Pulse], s0: f64, s1: f64, df: f64,
     let first_start = pieces.iter().map(|p| start_of(p)).fold(f64::MAX, f64::min);
     let used_lo = match (via_vis, v) { (true, Some(v)) => v.t_leader, _ => first_start - b * 1.05 };
     let used_hi = if has_fit { last_end + b * 1.05 } else { t_end };
-    if used_lo - s0 > 3.0 { decode_segment(dm, pulses, s0, used_lo, df, None, out, depth + 1); }
-    if s1 - used_hi > 3.0 { decode_segment(dm, pulses, used_hi, s1, df, None, out, depth + 1); }
+    if used_lo - s0 > 3.0 { decode_segment(dm, bands, pulses, s0, used_lo, df, None, out, depth + 1); }
+    if s1 - used_hi > 3.0 { decode_segment(dm, bands, pulses, used_hi, s1, df, None, out, depth + 1); }
+}
+
+/// 局部微调的对比度门槛：最好偏移上的平均同步分数比半行外高这么多才采用
+const LOCAL_MIN: f64 = 0.08;
+/// 一行的图像带比参考带高这么多 dB 才算有图（见 Bands）
+const ROW_SNR_MIN: f64 = 3.0;
+/// 有图的行中间，连续不到这么多行没信号算短暂衰落，照画
+const SHORT_FADE: usize = 4;
+/// 软同步叠加：峰至少高出背景这么多个标准差才算找到图
+const SOFT_MIN: f64 = 6.5;
+
+/// 局部偏移：采用了的做 9 点中值平滑，没采用的取最近一个采用了的（一个都没有就是 0）
+fn smooth_offsets(raw: &[Option<f64>]) -> Vec<f64> {
+    let n = raw.len();
+    let mut out = vec![0.0; n];
+    let have: Vec<usize> = (0..n).filter(|&i| raw[i].is_some()).collect();
+    if have.is_empty() { return out; }
+    for i in 0..n {
+        let mut v: Vec<f64> = (i.saturating_sub(4)..(i + 5).min(n)).filter_map(|j| raw[j]).collect();
+        if v.is_empty() {
+            let j = *have.iter().min_by_key(|&&j| (j as i64 - i as i64).abs()).unwrap();
+            out[i] = raw[j].unwrap();
+            continue;
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        out[i] = v[v.len() / 2];
+    }
+    out
+}
+
+/// 三个带通滤波器的功率前缀和：图像带 1500–2300 Hz，两边的参考带 500–1050、2500–2950 Hz。
+/// 「这一行有没有图」看图像带的功率密度比两个参考带里大的那个高多少 dB：
+/// 纯噪声 ≈ 0 dB（两段真实录音实测 −0.7…+0.9），有图 +4…+15 dB。
+/// （2 ms 小段的相干度、频率落在哪里都分不开：窄带噪声在 2 ms 里也像一个音）
+pub(crate) struct Bands { fs: f64, img: Vec<f64>, lo: Vec<f64>, hi: Vec<f64> }
+
+/// RBJ 带通（0 dB 峰值）两级级联，输出功率的前缀和
+fn band_cum(x: &[f32], fs: f64, f0: f64, bw: f64) -> Vec<f64> {
+    let w0 = 2.0 * std::f64::consts::PI * f0 / fs;
+    let q = f0 / bw;
+    let alpha = w0.sin() / (2.0 * q);
+    let a0 = 1.0 + alpha;
+    let (b0, b2) = (alpha / a0, -alpha / a0);
+    let (a1, a2) = (-2.0 * w0.cos() / a0, (1.0 - alpha) / a0);
+    let mut st = [[0.0f64; 4]; 2]; // 每级：x1 x2 y1 y2
+    let mut cum = Vec::with_capacity(x.len() + 1);
+    cum.push(0.0);
+    let mut acc = 0.0;
+    for &v in x {
+        let mut u = v as f64;
+        for s in st.iter_mut() {
+            let y = b0 * u + b2 * s[1] - a1 * s[2] - a2 * s[3];
+            s[1] = s[0]; s[0] = u; s[3] = s[2]; s[2] = y;
+            u = y;
+        }
+        acc += u * u;
+        cum.push(acc);
+    }
+    cum
+}
+
+impl Bands {
+    pub(crate) fn new(x: &[f32], fs: f64) -> Bands {
+        Bands { fs, img: band_cum(x, fs, 1900.0, 800.0), lo: band_cum(x, fs, 775.0, 550.0), hi: band_cum(x, fs, 2725.0, 450.0) }
+    }
+    fn pw(c: &[f64], a: usize, b: usize) -> f64 { if b > a { (c[b] - c[a]) / (b - a) as f64 } else { 0.0 } }
+    /// [t1, t2) 里图像带比参考带高多少 dB（按带宽归一成功率密度）
+    pub(crate) fn snr_db(&self, t1: f64, t2: f64) -> f64 {
+        let n = self.img.len() - 1;
+        let a = ((t1 * self.fs).max(0.0) as usize).min(n);
+        let b = ((t2 * self.fs).max(0.0) as usize).min(n);
+        if b <= a + 10 { return f64::MIN; }
+        let pi = Self::pw(&self.img, a, b) / 800.0;
+        let r = (Self::pw(&self.lo, a, b) / 550.0).max(Self::pw(&self.hi, a, b) / 450.0);
+        if pi <= 0.0 || r <= 0.0 { return f64::MIN; }
+        10.0 * (pi / r).log10()
+    }
+}
+
+/// 用软同步叠加校正拟合的周期和相位（行号 k 保持不变）。叠加不显著、或者和原拟合对不上（周期差 > 300 ppm、
+/// 相位差 > 3 ms）就不改
+fn refine_soft(soft: &soft::Soft, fit: Fit, s0: f64, s1: f64) -> Fit {
+    if fit.inliers == 0 { return fit; }
+    let sp = fit.spec;
+    let span = sp.syncs() as f64 * fit.b;
+    let lo = s0.max(fit.t(fit.k_min) - span);
+    let hi = s1.min(fit.t(fit.k_max) + span);
+    let Some(r) = soft::search(soft, sp.sync_ms / 1e3, lo, hi, fit.b, 300e-6) else { return fit };
+    let dbg = std::env::var("SSTV_V2_DEBUG").is_ok();
+    let k_mid = (fit.k_min + fit.k_max) / 2;
+    let t_mid = fit.t(k_mid);
+    let j = ((t_mid - r.a) / r.b).round();
+    let dph = r.a + j * r.b - t_mid;
+    if dbg { eprintln!("  软同步校正 {}：峰 {:.1}σ 周期 {:.4} → {:.4}ms，中点相位差 {:+.2}ms", sp.name, r.sigma, fit.b * 1e3, r.b * 1e3, dph * 1e3); }
+    if r.sigma < SOFT_MIN || (r.b / fit.b - 1.0).abs() > 300e-6 || dph.abs() > 3e-3 { return fit; }
+    // 新的 a：使第 k_mid 行落在叠加找到的那条同步上
+    let a = r.a + j * r.b - k_mid as f64 * r.b;
+    Fit { a, b: r.b, ..fit }
+}
+
+/// 逐个脉冲拟合不出来时：用排名前几的模式做种子，在整段里叠加软同步找周期和相位；
+/// 峰够显著，再按「这一行有没有图像音调」定出有图的行的范围
+fn soft_fit(bands: &Bands, soft: &soft::Soft, ranked: &[Fit], s0: f64, s1: f64) -> Option<Fit> {
+    let dbg = std::env::var("SSTV_V2_DEBUG").is_ok();
+    let mut seen: Vec<Mode> = Vec::new();
+    let mut best: Option<(soft::Fold, &'static Spec)> = None;
+    for f in ranked.iter().take(6) {
+        if seen.contains(&f.spec.mode) { continue; }
+        seen.push(f.spec.mode);
+        if seen.len() > 3 { break; }
+        if let Some(r) = soft::search(soft, f.spec.sync_ms / 1e3, s0, s1, f.b, 600e-6) {
+            if dbg { eprintln!("  软同步 {}：峰 {:.1}σ 周期 {:.4}ms", f.spec.name, r.sigma, r.b * 1e3); }
+            if best.as_ref().map_or(true, |(x, _)| r.sigma > x.sigma) { best = Some((r, f.spec)); }
+        }
+    }
+    let (r, sp) = best?;
+    if r.sigma < SOFT_MIN { return None; }
+    let n = ((s1 - r.a) / r.b).floor() as i64;
+    let tone: Vec<bool> = (0..n).map(|k| { let t = r.a + k as f64 * r.b; bands.snr_db(t, t + r.b) >= ROW_SNR_MIN }).collect();
+    // 一张图最多 syncs 行：在这个长度的窗口里找有图的行最多的一段。有图的行太少、或者稀稀拉拉散着（不到六成），
+    // 是噪声碰巧凑出来的节奏，不算图（2026-12-06：一段 611 秒的弱 UmKA-1 录音，113 行「有图」散在 1143 行里）
+    let len = (sp.syncs() as usize).min(tone.len());
+    let mut acc: usize = tone[..len].iter().filter(|&&x| x).count();
+    let (mut best_n, mut best_i) = (acc, 0usize);
+    for i in 1..=(tone.len() - len) {
+        if tone[i - 1] { acc -= 1; }
+        if tone[i + len - 1] { acc += 1; }
+        if acc > best_n { best_n = acc; best_i = i; }
+    }
+    let win = &tone[best_i..best_i + len];
+    let k_min = (best_i + win.iter().position(|&x| x)?) as i64;
+    let k_max = (best_i + win.iter().rposition(|&x| x)?) as i64;
+    let cnt = best_n;
+    let span = (k_max - k_min + 1) as f64;
+    if cnt < 16 || (cnt as f64) < 0.6 * span {
+        if dbg { eprintln!("  软同步 {}：有图 {} 行散在 {} 行里，不算图", sp.name, cnt, span); }
+        return None;
+    }
+    let score = ((r.sigma - 4.0) / 10.0).clamp(0.15, 0.6) * (cnt as f64 / span);
+    if dbg { eprintln!("  软同步定下 {}：k {}..{}，有图 {} 行，分 {:.2}", sp.name, k_min, k_max, cnt, score); }
+    Some(Fit { spec: sp, a: r.a, b: r.b, k_min, k_max, inliers: cnt, coverage: cnt as f64 / span, purity: 0.0,
+               structure: 0.5, score, rms_ms: 0.0, in_span: cnt })
 }
 
 /// 同一张图里的几段同步。正常只有一段（一条直线 a + b·k）；
