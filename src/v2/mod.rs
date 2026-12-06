@@ -284,8 +284,9 @@ fn decode_segment(dm: &Demod, bands: &Bands, pulses: &[sync::Pulse], s0: f64, s1
 const LOCAL_MIN: f64 = 0.08;
 /// 一行的图像带比参考带高这么多 dB 才算有图（见 Bands）
 const ROW_SNR_MIN: f64 = 3.0;
-/// 有图的行中间，连续不到这么多行没信号算短暂衰落，照画
-const SHORT_FADE: usize = 4;
+/// 有图的行中间，连续不到这么多行没信号算短暂衰落，照画（画出来是噪点，但看得出图是连续的，可能还认得出一点内容）；
+/// 更长的才是断档、信号消失，留黑。2026-12-06 用户定 12 行（原来 4 行：13:54 那张 4 秒的衰落被留成了黑条）
+const SHORT_FADE: usize = 12;
 /// 软同步叠加：峰至少高出背景这么多个标准差才算找到图
 const SOFT_MIN: f64 = 6.5;
 
