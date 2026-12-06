@@ -379,24 +379,62 @@ fn refine_soft(soft: &soft::Soft, fit: Fit, s0: f64, s1: f64) -> Fit {
     Fit { a, b: r.b, ..fit }
 }
 
+/// [s0, s1) 里有没有连续 min_s 秒以上、每秒图像带都比参考带高 ROW_SNR_MIN 的一段
+fn tone_run(bands: &Bands, s0: f64, s1: f64, min_s: f64) -> bool {
+    let (mut run, mut t) = (0.0, s0);
+    while t + 1.0 <= s1 {
+        if bands.snr_db(t, t + 1.0) >= ROW_SNR_MIN { run += 1.0; if run >= min_s { return true; } } else { run = 0.0; }
+        t += 1.0;
+    }
+    false
+}
+
 /// 逐个脉冲拟合不出来时：用排名前几的模式做种子，在整段里叠加软同步找周期和相位；
 /// 峰够显著，再按「这一行有没有图像音调」定出有图的行的范围
 fn soft_fit(bands: &Bands, soft: &soft::Soft, ranked: &[Fit], s0: f64, s1: f64) -> Option<Fit> {
     let dbg = std::env::var("SSTV_V2_DEBUG").is_ok();
     let mut seen: Vec<Mode> = Vec::new();
-    let mut best: Option<(soft::Fold, &'static Spec)> = None;
+    let mut best: Option<(soft::Fold, &'static Spec, f64)> = None;
+    // 种子：逐个脉冲排名前 3 的模式（带它们估出的周期）。离线分析（环境变量 SSTV_V2_SOFT_ALL）再加上常见模式的标称周期：
+    // 信号弱到逐个脉冲连候选都排不出来时也能试（每段多花几秒，实时接收不开）
+    let mut seeds: Vec<(&'static Spec, f64)> = Vec::new();
     for f in ranked.iter().take(6) {
-        if seen.contains(&f.spec.mode) { continue; }
-        seen.push(f.spec.mode);
-        if seen.len() > 3 { break; }
-        if let Some(r) = soft::search(soft, f.spec.sync_ms / 1e3, s0, s1, f.b, 600e-6) {
-            if dbg { eprintln!("  软同步 {}：峰 {:.1}σ 周期 {:.4}ms", f.spec.name, r.sigma, r.b * 1e3); }
-            if best.as_ref().map_or(true, |(x, _)| r.sigma > x.sigma) { best = Some((r, f.spec)); }
+        if seeds.iter().any(|(s, _)| s.mode == f.spec.mode) { continue; }
+        if seeds.len() >= 3 { break; }
+        seeds.push((f.spec, f.b));
+    }
+    // 只在有像 SSTV 的信号时才加：连续 20 秒以上图像带都比参考带高 3 dB（纯噪声的段跳过，省得十几个模式白叠加）
+    if std::env::var("SSTV_V2_SOFT_ALL").is_ok() && tone_run(bands, s0, s1, 20.0) {
+        for name in ["Scottie S1", "Scottie S2", "Scottie DX", "Martin M1", "Martin M2", "PD 120", "PD 180", "PD 90", "Robot 36", "Robot 72"] {
+            if let Some(sp) = modes::SPECS.iter().find(|s| s.name == name) {
+                if !seeds.iter().any(|(s, _)| s.mode == sp.mode) { seeds.push((sp, sp.line_ms / 1e3)); }
+            }
         }
     }
-    let (r, sp) = best?;
+    for (spec, b0) in seeds {
+        let f = Fit { spec, a: 0.0, b: b0, k_min: 0, k_max: 0, inliers: 0, coverage: 0.0, purity: 0.0, structure: 0.0, score: 0.0, rms_ms: 0.0, in_span: 0 };
+        if seen.contains(&f.spec.mode) { continue; }
+        seen.push(f.spec.mode);
+        // 叠加搜索的计算量和段长的平方成正比：段比两张图还长时，改成按 1.5 张图长的窗口、每次挪半张图滑着找
+        //（一小时的录音整段叠加要好几分钟，2026-12-06）
+        let img = f.spec.syncs() as f64 * f.b;
+        let wins: Vec<(f64, f64)> = if s1 - s0 <= 2.0 * img { vec![(s0, s1)] } else {
+            let mut v = Vec::new();
+            let mut lo = s0;
+            while lo < s1 - img * 0.5 { v.push((lo, (lo + 1.5 * img).min(s1))); lo += 0.5 * img; }
+            v
+        };
+        for (lo, hi) in wins {
+            if let Some(r) = soft::search(soft, f.spec.sync_ms / 1e3, lo, hi, f.b, 600e-6) {
+                if best.as_ref().map_or(true, |(x, _, _)| r.sigma > x.sigma) { best = Some((r, f.spec, hi)); }
+            }
+        }
+        if dbg { if let Some((r, sp, _)) = &best { eprintln!("  软同步 {}：峰 {:.1}σ 周期 {:.4}ms", sp.name, r.sigma, r.b * 1e3); } }
+    }
+    let (r, sp, hi) = best?;
     if r.sigma < SOFT_MIN { return None; }
-    let n = ((s1 - r.a) / r.b).floor() as i64;
+    // 有图的行只在找到它的那个窗口里数（离窗口远了，周期的小误差会累积）
+    let n = ((hi - r.a) / r.b).floor() as i64;
     let tone: Vec<bool> = (0..n).map(|k| { let t = r.a + k as f64 * r.b; bands.snr_db(t, t + r.b) >= ROW_SNR_MIN }).collect();
     // 一张图最多 syncs 行：在这个长度的窗口里找有图的行最多的一段。有图的行太少、或者稀稀拉拉散着（不到六成），
     // 是噪声碰巧凑出来的节奏，不算图（2026-12-06：一段 611 秒的弱 UmKA-1 录音，113 行「有图」散在 1143 行里）
