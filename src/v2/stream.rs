@@ -125,6 +125,10 @@ pub struct StreamDecoder {
     threads: Vec<JoinHandle<()>>,
     /// 已经报过的图的时间范围（去重用）
     claimed: Vec<(ImgId, f64, f64)>,
+    /// 每张图开始时的模式和有没有 VIS（去重：下一张有自己的 VIS、模式又不同，就不是同一张）
+    modes: std::collections::HashMap<ImgId, (&'static str, bool)>,
+    /// 被新图截短过认领的图（cut_before）：它们认领的结尾不再限制后面的图往前取整段解码的范围
+    cut: std::collections::HashSet<ImgId>,
     /// 上一张图实时层结束的时刻：锁定只用这之后的同步，免得拿刚画完那张图的同步又锁一次
     last_end: f64,
     /// 实时层最近一次看到「像图」的迹象：锁定时有可用的拟合、VIS、正在画的图。补漏只在最近 5 分钟有迹象时才跑
@@ -167,6 +171,8 @@ impl StreamDecoder {
             rx_res,
             threads: Vec::new(),
             claimed: Vec::new(),
+            modes: std::collections::HashMap::new(),
+            cut: std::collections::HashSet::new(),
             last_end: f64::MIN,
             last_hint: f64::MIN,
             df_cand: (0..=10).map(|i| (-250.0 + 50.0 * i as f64, Vec::new())).collect(),
@@ -306,11 +312,25 @@ impl StreamDecoder {
             last_v: None, last_u: None,
         };
         ev.push(Event::Started { img: rx.img, spec: sp, via_vis: true, t: v.t_leader });
+        self.cut_before(rx.img, v.t_leader);
         self.claimed.push((rx.img, v.t_leader, rx.nominal_end()));
+        self.modes.insert(rx.img, (sp.name, true));
         self.rx = Some(rx);
     }
 
     fn alloc(&mut self) -> ImgId { let i = self.next_id; self.next_id += 1; i }
+
+    /// 新图从 t 开始：前面没收完的图（Lost 以后还在等定稿）认领的时间和定稿的范围都截到 t。
+    /// 2026-12-07 用户报的 bug：上一张 Lost 以后按标称图长把后面 5 分钟都划给自己，下一张完整的好图查重时和它重叠，
+    /// 被当成「同一张图」丢了，上一张反倒拿下一张的声音按自己的模式解出一张乱码（VK3AOB 的 Scottie DX、VK2AGS 的 Scottie S1）
+    fn cut_before(&mut self, new: ImgId, t: f64) {
+        for c in self.claimed.iter_mut() { if c.0 != new && c.1 < t && c.2 > t { c.2 = t; self.cut.insert(c.0); } }
+        for j in self.jobs.iter_mut() {
+            if j.img != new && !j.started && j.live_span.0 < t && j.span.1 > t + 0.2 { j.span.1 = t + 0.2; j.due = j.span.1; }
+        }
+        // 上一张不能再接着画了
+        if self.paused.as_ref().is_some_and(|p| p.t0 < t) { self.paused = None; }
+    }
 
     fn try_lock(&mut self, now: f64, ev: &mut Vec<Event>) {
         let w0 = (now - LOCK_WIN).max(self.last_end + 0.05);
@@ -352,7 +372,9 @@ impl StreamDecoder {
             eprintln!("  [流] {:.1}s 锁定 {} a={:.3} b={:.4} k {}..{} 同步 {} 窗 {:.1}-{:.1}", now, sp.name, rx.a, rx.b, f.k_min, f.k_max, f.inliers, w0, now);
         }
         ev.push(Event::Started { img: rx.img, spec: sp, via_vis: false, t: rx.t0 });
+        self.cut_before(rx.img, rx.t0);
         self.claimed.push((rx.img, rx.t0, rx.nominal_end()));
+        self.modes.insert(rx.img, (sp.name, false));
         self.rx = Some(rx);
     }
 
@@ -447,7 +469,9 @@ impl StreamDecoder {
             _ => t_end + 5.0,
         };
         // 往前不越过上一张图的结尾，免得整段解码把上一张的尾巴当成主角
-        let prev_end = self.claimed.iter().filter(|c| c.0 != r.img && c.2 <= r.t0 + 1.0).map(|c| c.2).fold(f64::MIN, f64::max);
+        // 被新图截短过的那张不算（自动锁定时算出的开始常比真正的开始晚，新图的整段解码要往前多取；
+        // 2026-12-07 回归：hf20m_m2_s2_takeover_kiwi 的 Scottie S2 原来定稿 131 行，截了以后只剩 25 行）
+        let prev_end = self.claimed.iter().filter(|c| c.0 != r.img && c.2 <= r.t0 + 1.0 && !self.cut.contains(&c.0)).map(|c| c.2).fold(f64::MIN, f64::max);
         let span = ((r.t0 - 20.0).max(prev_end), s1);
         match self.jobs.iter_mut().find(|j| j.img == r.img && !j.started) {
             Some(j) => { j.live_span.1 = live_span.1; j.span.1 = j.span.1.max(span.1); j.due = j.span.1; }
@@ -519,16 +543,25 @@ impl StreamDecoder {
                 self.jobs.retain(|j| j.img != img);
                 let mut out = res.out;
                 for d in out.iter_mut() { shift(d); }
-                let best = out.into_iter().max_by(|x, y| Self::overlap((x.t_start, x.t_end), live)
-                    .partial_cmp(&Self::overlap((y.t_start, y.t_end), live)).unwrap());
+                // 先在和实时预览同一模式的结果里挑（整段解码的范围往前多取了 20 秒，可能把上一张的 VIS 也包进来，
+                // 按上一张的模式把后面整段解成一张横跨全段的乱码，按重叠挑会挑中它；2026-12-07 VK3AOB 那张）
+                let live_mode = self.modes.get(&img).map(|m| m.0);
+                let same: Vec<bool> = out.iter().map(|d| Some(d.spec.name) == live_mode && Self::overlap((d.t_start, d.t_end), live) > 0.0).collect();
+                let any_same = same.iter().any(|&v| v);
+                let best = out.into_iter().zip(same).filter(|(_, s)| !any_same || *s).map(|(d, _)| d)
+                    .max_by(|x, y| Self::overlap((x.t_start, x.t_end), live).partial_cmp(&Self::overlap((y.t_start, y.t_end), live)).unwrap());
                 let Some(d) = best.filter(|d| Self::overlap((d.t_start, d.t_end), live) > 0.0) else {
+                    // 解不出：撤掉它的认领，不再拿它去挡后面的图（2026-12-07）
+                    self.claimed.retain(|c| c.0 != img);
                     ev.push(Event::Abandoned { img, dup_of: None });
                     return;
                 };
                 let span = (d.t_start, d.t_end);
-                // 和别的已经定稿的图是同一张（结束后又锁上成了新图）
+                // 和别的已经定稿的图是同一张（结束后又锁上成了新图）。这张有自己的 VIS、模式又和那张不同，就不是同一张
+                let mine = self.modes.get(&img).copied();
                 if let Some(&(other, ..)) = self.claimed.iter().find(|c| c.0 != img && c.0 < img
-                        && Self::overlap((c.1, c.2), span) > 0.5 * (span.1 - span.0).min(c.2 - c.1)) {
+                        && Self::overlap((c.1, c.2), span) > 0.5 * (span.1 - span.0).min(c.2 - c.1)
+                        && !(mine.is_some_and(|m| m.1) && self.modes.get(&c.0).is_some_and(|o| Some(o.0) != mine.map(|m| m.0)))) {
                     self.claimed.retain(|c| c.0 != img);
                     ev.push(Event::Abandoned { img, dup_of: Some(other) });
                     return;
@@ -560,6 +593,9 @@ impl StreamDecoder {
         }
         let old = self.now() - RAW_KEEP - 60.0;
         self.claimed.retain(|c| c.2 > old);
+        let live: Vec<ImgId> = self.claimed.iter().map(|c| c.0).collect();
+        self.modes.retain(|k, _| live.contains(k) || self.jobs.iter().any(|j| j.img == *k) || self.rx.as_ref().is_some_and(|r| r.img == *k));
+        self.cut.retain(|k| live.contains(k));
     }
 
     /// 这张图的录音：有 VIS 的从引导音前 2 秒开始
