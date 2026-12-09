@@ -55,6 +55,8 @@ pub enum Event {
 
 const RAW_KEEP: f64 = 360.0;
 const DM_KEEP: f64 = 30.0;
+/// 解调结果多出这么多秒才裁一次（见 step 第 6 步）
+const TRIM_SLACK: f64 = 5.0;
 const LOCK_WIN: f64 = 12.0;
 const LOCK_MIN_SYNCS: usize = 8;
 const SCAN_EVERY: f64 = 60.0;
@@ -278,7 +280,9 @@ impl StreamDecoder {
             Some(r) => (r.a - 2.0 * r.b - 1.0).min(now - DM_KEEP),
             None => now - DM_KEEP,
         };
-        self.dm.trim_before(keep_from);
+        // 攒够 TRIM_SLACK 秒再裁：裁一次要把留着的 30 秒前缀和（36 万个点）整体挪一遍、逐个减一次，
+        // 原来每块都裁，块越小越费——K5 上 elfradio-ft8 的帧短，一个频道线程占一个核的约 7%，解码本身只占 1%（2026-12-09）
+        if keep_from - self.dm.start() >= TRIM_SLACK { self.dm.trim_before(keep_from); }
         let pk = now - SCAN_WIN - 30.0;
         if self.pulses.first().is_some_and(|p| p.t < pk) { self.pulses.retain(|p| p.t >= pk); }
         if let Some(p) = &self.paused { if now > p.nominal_end() + 2.0 { self.paused = None; } }
@@ -494,6 +498,14 @@ impl StreamDecoder {
     fn spawn(&mut self, kind: JobKind, t0: f64, t1: f64) {
         let (s0, x) = self.slice(t0, t1);
         let tx = self.tx.clone();
+        // 回归比对用：定稿和补漏当场做完。后台线程的结果什么时候回来取决于回放快慢，
+        // 回放速度一变（比如 2026-12-09 省掉每块的裁剪，回放快了 8 倍），补漏落在流的不同位置，出图会不一样，比不出改动本身的影响
+        if std::env::var("SSTV_V2_SYNC_JOBS").is_ok() {
+            let t = std::time::Instant::now();
+            let out = if x.len() > FS as usize { super::decode(&x, FS as f64) } else { Vec::new() };
+            let _ = tx.send(JobResult { kind, t0: s0, out, secs: t.elapsed().as_secs_f64() });
+            return;
+        }
         self.threads.retain(|h| !h.is_finished());
         self.threads.push(std::thread::spawn(move || {
             let t = std::time::Instant::now();
