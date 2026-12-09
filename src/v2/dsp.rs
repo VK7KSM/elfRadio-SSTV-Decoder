@@ -19,6 +19,11 @@ impl Cx {
 
 pub const F0: f64 = 1700.0;
 
+/// 噪声对测频的拉偏校正（2026-12-09，见 Demod::freq_nc）：n0 每个样本的噪声功率（0 = 不扣），
+/// (re, im) 噪声在 Σ z·z̄₋₁ 里的方向和大小（相邻两个 z 的相关系数；白噪声是实数 Demod::rho ≈ 0.94）
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Nc { pub n0: f64, pub re: f64, pub im: f64 }
+
 pub struct Demod {
     pub fs: f64,
     /// d 的前缀和，长度 n+1；cum[0] 对应绝对样本序号 base 之前
@@ -44,7 +49,10 @@ pub struct Demod {
     /// 上一个 z（算 d 用）
     z_prev: Option<Cx>,
     finished: bool,
+    /// 白噪声过了混频和低通以后，相邻两个 z 的相关系数（Σh·h₊₁ / Σh²）：噪声在 Σd 里贡献 ρ × 噪声功率，方向是 F0
+    pub rho: f64,
 }
+
 
 /// Blackman 窗 sinc 低通
 fn lowpass(fs: f64, cutoff: f64, taps: usize) -> Vec<f64> {
@@ -81,10 +89,11 @@ impl Demod {
         let h = lowpass(fs, 1250.0, taps);
         let half = taps / 2;
         let w = 2.0 * PI * F0 / fs;
+        let rho = h.windows(2).map(|p| p[0] * p[1]).sum::<f64>() / h.iter().map(|v| v * v).sum::<f64>();
         Demod {
             fs, cum: vec![Cx::default()], pcum: vec![0.0], n: 0, base: 0,
             h, half, osc: (1.0, 0.0), osc_w: (w.cos(), w.sin()),
-            bi: Vec::new(), bq: Vec::new(), in_base: 0, n_in: 0, z_prev: None, finished: false,
+            bi: Vec::new(), bq: Vec::new(), in_base: 0, n_in: 0, z_prev: None, finished: false, rho,
         }
     }
 
@@ -193,6 +202,50 @@ impl Demod {
         Some(F0 + s.im.atan2(s.re) * self.fs / (2.0 * PI))
     }
 
+    #[inline]
+    fn pcum_at(&self, pos: f64) -> f64 {
+        let p = (pos - self.base as f64).clamp(0.0, self.n as f64);
+        let i = p.floor() as usize;
+        if i >= self.n { return self.pcum[self.n]; }
+        self.pcum[i] + (self.pcum[i + 1] - self.pcum[i]) * (p - i as f64)
+    }
+
+    /// 和 freq 一样，但先扣掉噪声的拉偏（2026-12-09）。
+    /// freq 是 Σ z·z̄₋₁ 的角度；噪声在这个和里的期望是 ρ × 噪声功率、方向朝 F0（1700 Hz），信号弱时测出的频率被往 1700 拉：
+    /// 1200 Hz 的同步测高、2300 Hz 的白测低。n0 是每个样本的噪声功率（noise_from_tone 从同步段估），扣掉 ρ·n0·样本数再取角度。
+    /// 噪声扣得不比这一段总功率的九成多（这一段比平均噪声还弱时只扣九成，免得角度翻到对面去）
+    #[inline]
+    pub fn freq_nc(&self, t1: f64, t2: f64, nc: Nc) -> Option<f64> {
+        if nc.n0 <= 0.0 { return self.freq(t1, t2); }
+        if t2 <= self.start() || t1 >= self.dur() || t2 <= t1 { return None; }
+        let s = self.cum_at(t2 * self.fs).sub(self.cum_at(t1 * self.fs));
+        let p = self.pcum_at(t2 * self.fs) - self.pcum_at(t1 * self.fs);
+        let n = (nc.n0 * (t2 - t1) * self.fs).min(0.9 * p);
+        let (re, im) = (s.re - nc.re * n, s.im - nc.im * n);
+        if re == 0.0 && im == 0.0 { return None; }
+        Some(F0 + im.atan2(re) * self.fs / (2.0 * PI))
+    }
+
+    /// 一段已知是单音（同步）的音频里，每个样本的噪声功率。
+    /// 单音的 Σd 长度等于它的功率 S；加上噪声 N：Σd = S·e^{jφ} + ρN，总功率 P = S + N。
+    /// 由 |Σd − ρN| = P − N 解 N（取 0..P 之间的根）。解不出（太短、没信号）返回 None
+    pub fn noise_from_tone(&self, t1: f64, t2: f64, rho: (f64, f64)) -> Option<f64> {
+        if t2 <= self.start() || t1 >= self.dur() || t2 <= t1 { return None; }
+        let len = (t2 - t1) * self.fs;
+        if len < 8.0 { return None; }
+        let s = self.cum_at(t2 * self.fs).sub(self.cum_at(t1 * self.fs));
+        let p = self.pcum_at(t2 * self.fs) - self.pcum_at(t1 * self.fs);
+        if p <= 0.0 { return None; }
+        // |s − ρN| = P − N：(|ρ|²−1)N² + 2(P − Re(s·ρ̄))N + (|s|² − P²) = 0
+        let (a, b, c) = (rho.0 * rho.0 + rho.1 * rho.1 - 1.0, 2.0 * (p - (s.re * rho.0 + s.im * rho.1)), s.re * s.re + s.im * s.im - p * p);
+        let disc = b * b - 4.0 * a * c;
+        if disc < 0.0 { return None; }
+        let r = disc.sqrt();
+        let n = [(-b + r) / (2.0 * a), (-b - r) / (2.0 * a)].into_iter().filter(|n| (-1e-9 * p..=p).contains(n)).fold(f64::NAN, f64::min);
+        if !n.is_finite() { return None; }
+        Some(n.max(0.0) / len)
+    }
+
     /// 和 freq 一样，但同时给出「相干度」：|Σd| / Σ|d| 的近似（用功率归一），
     /// 纯净单音接近 1，噪声接近 0。用来估信噪比。
     pub fn freq_coh(&self, t1: f64, t2: f64) -> Option<(f64, f64)> {
@@ -242,6 +295,27 @@ mod tests {
         let d = Demod::new(&x, fs);
         let f = d.freq(0.2, 0.3).unwrap();
         assert!((f - 1234.5).abs() < 0.5, "{}", f);
+    }
+
+    #[test]
+    fn 扣掉噪声的拉偏() {
+        // 1200 Hz 单音加白噪声（固定种子）：普通测频被噪声往 1700 拉高；先从这段估噪声再扣，回到 1200 附近
+        let fs = 12000.0;
+        let mut r: u64 = 12345;
+        let mut noise = || { let mut s = 0.0; for _ in 0..12 { r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); s += (r >> 11) as f64 / (1u64 << 53) as f64; } s - 6.0 };
+        let x: Vec<f32> = (0..24000).map(|i| ((2.0 * PI * 1200.0 * i as f64 / fs).sin() * 0.5 + 0.35 * noise()) as f32).collect();
+        let d = Demod::new(&x, fs);
+        let raw = d.freq(0.2, 1.8).unwrap();
+        let n0 = d.noise_from_tone(0.2, 1.8, (d.rho, 0.0)).unwrap();
+        let nc = d.freq_nc(0.2, 1.8, Nc { n0, re: d.rho, im: 0.0 }).unwrap();
+        assert!(raw > 1230.0, "没扣：{raw}");
+        assert!((nc - 1200.0).abs() < 10.0, "扣了：{nc}（没扣 {raw}）");
+        // 干净的单音：估出的噪声接近 0，扣不扣一样
+        let y: Vec<f32> = (0..12000).map(|i| (2.0 * PI * 1900.0 * i as f64 / fs).sin() as f32).collect();
+        let e = Demod::new(&y, fs);
+        let n0 = e.noise_from_tone(0.2, 0.8, (e.rho, 0.0)).unwrap();
+        let p = e.power(0.2, 0.8);
+        assert!(n0 < 0.01 * p, "{n0} {p}");
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! 色度窗口按这张图的噪声自适应：噪声大时加长到几个像素，压住彩色噪点。噪声从同步脉冲（恒定 1200 Hz）里直接量。
 //! 收发时钟不一致时，行内各段按同样比例伸缩（Fit::scale）。
 
-use super::dsp::Demod;
+use super::dsp::{Demod, Nc};
 use super::modes::{Chan, Layout, Seg, SegKind, Spec};
 
 pub struct Image {
@@ -87,7 +87,8 @@ fn luma_window(dm: &Demod, segs: &[Seg], times: &[Option<f64>], sc: f64, px: f64
 
 /// times[j]：第 j 个同步周期的同步起点（秒）；sc：行内时间缩放；
 /// [t_lo, t_hi) 之外的数据不用（属于别的图或者没有信号）
-pub fn render(dm: &Demod, sp: &Spec, times: &[Option<f64>], sc: f64, df: f64, t_lo: f64, t_hi: f64) -> Image {
+/// nc：扣掉噪声对测频的拉偏（见 Demod::freq_nc；默认值 = 不扣）
+pub fn render(dm: &Demod, sp: &Spec, times: &[Option<f64>], sc: f64, df: f64, nc: Nc, t_lo: f64, t_hi: f64) -> Image {
     let w = sp.width as usize;
     let h = sp.height as usize;
     let mut rgb = vec![0u8; w * h * 3];
@@ -129,7 +130,7 @@ pub fn render(dm: &Demod, sp: &Spec, times: &[Option<f64>], sc: f64, df: f64, t_
             let c = t_a + px * (x as f64 + 0.5);
             // 窗口不越出本通道，免得把门廊、同步混进边上的像素
             let (a, b) = ((c - hw).max(t_a), (c + hw).min(t_b));
-            lum(dm.freq(a, b), df)
+            lum(dm.freq_nc(a, b, nc), df)
         }).collect())
     };
     let put = |rgb: &mut Vec<u8>, row: usize, x: usize, c: [u8; 3]| {
@@ -185,7 +186,7 @@ pub fn render(dm: &Demod, sp: &Spec, times: &[Option<f64>], sc: f64, df: f64, t_
                 };
                 ys.push(chan(t, Chan::Y));
                 cs.push(chan(t, Chan::C));
-                let f = dm.freq(t + sc * (sep.start_ms + 0.5) / 1e3, t + sc * (sep.start_ms + sep.len_ms - 0.5) / 1e3);
+                let f = dm.freq_nc(t + sc * (sep.start_ms + 0.5) / 1e3, t + sc * (sep.start_ms + sep.len_ms - 0.5) / 1e3, nc);
                 is_v.push(match f {
                     Some(f) if (f - df) < 1800.0 => true,
                     Some(_) => false,

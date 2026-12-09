@@ -12,7 +12,7 @@ pub mod stream;
 pub mod sync;
 pub mod vis;
 
-use dsp::Demod;
+use dsp::{Demod, Nc};
 use identify::Fit;
 use modes::{Layout, Spec};
 
@@ -260,8 +260,14 @@ fn decode_segment(dm: &Demod, bands: &Bands, pulses: &[sync::Pulse], s0: f64, s1
     let times: Vec<Option<f64>> = tj.iter().zip(&ok).map(|(&t, &o)| if o { Some(t) } else { None }).collect();
     let (t_lo, t_hi) = match (via_vis, t_img) { (true, Some(t0)) => (t0 - 0.05, s1), _ => (s0, s1) };
     // 出图用的频偏：用这张图每一行里已知频率的段重新测一次（比 VIS 或同步脉冲估的准，色度对频偏很敏感）
-    let df = if has_fit { refine_df(dm, sp, &times, fit.scale(), df) } else { df };
-    let img = render::render(dm, sp, &times, fit.scale(), df, t_lo, t_hi);
+    // 噪声对测频的拉偏（2026-12-09：14.230 的弱 PD 290 定稿整张偏绿，按同步测出 +115 Hz 频偏，实际像素要按 −90 Hz 才对）：
+    // 从每行的同步段估噪声功率，测频偏和画像素时都先扣掉
+    let nc = if has_fit && std::env::var("SSTV_V2_NO_NC").is_err() { noise_level(dm, sp, &times, fit.scale()) } else { Nc::default() };
+    let df_img = if has_fit { refine_df(dm, sp, &times, fit.scale(), df, nc) } else { df };
+    // 前后剩下的段拿细测出的频偏接着找图；细测跳得太远（> 150 Hz）就还用进来时的（12-09：6905 kHz 那段一张 Robot 36
+    // 细测到 +578 Hz，传给后面的段，后面一张 Robot 36 和一张 Robot 72 就找不到了）
+    let df_next = if (df_img - df).abs() <= 150.0 { df_img } else { df };
+    let img = render::render(dm, sp, &times, fit.scale(), df_img, nc, t_lo, t_hi);
     let rows = img.row_has_data.iter().filter(|&&x| x).count() as u32;
     if rows == 0 { return; }
     if rows < sp.height { partial = true; }
@@ -270,14 +276,14 @@ fn decode_segment(dm: &Demod, bands: &Bands, pulses: &[sync::Pulse], s0: f64, s1
     let score = fit.score;
     out.push(Decoded {
         spec: sp, image: img, via_vis, score, coverage: fit.coverage, structure: fit.structure,
-        skew_ppm: fit.skew_ppm(), df, t_start: t_start.max(0.0), t_end: t_end.min(dm.dur()), rows, partial,
+        skew_ppm: fit.skew_ppm(), df: df_img, t_start: t_start.max(0.0), t_end: t_end.min(dm.dur()), rows, partial,
     });
     // 这张图前后还剩下大段音频：可能还有别的图（没有 VIS 的模式切换）。按实际有同步的范围算
     let first_start = pieces.iter().map(|p| start_of(p)).fold(f64::MAX, f64::min);
     let used_lo = match (via_vis, v) { (true, Some(v)) => v.t_leader, _ => first_start - b * 1.05 };
     let used_hi = if has_fit { last_end + b * 1.05 } else { t_end };
-    if used_lo - s0 > 3.0 { decode_segment(dm, bands, pulses, s0, used_lo, df, None, out, depth + 1); }
-    if s1 - used_hi > 3.0 { decode_segment(dm, bands, pulses, used_hi, s1, df, None, out, depth + 1); }
+    if used_lo - s0 > 3.0 { decode_segment(dm, bands, pulses, s0, used_lo, df_next, None, out, depth + 1); }
+    if s1 - used_hi > 3.0 { decode_segment(dm, bands, pulses, used_hi, s1, df_next, None, out, depth + 1); }
 }
 
 /// 局部微调的对比度门槛：最好偏移上的平均同步分数比半行外高这么多才采用
@@ -521,27 +527,83 @@ fn find_pieces(dm: &Demod, fit: &Fit, pulses: &[sync::Pulse], lo: f64, hi: f64, 
     pieces
 }
 
+/// 这张图每个样本的噪声功率：每行同步段用 Demod::noise_from_tone 估，取中位数。
+/// 同步段两头各让开解调低通的半长（3 ms）再加 0.5 ms，免得把旁边的门廊、像素漏进来当成噪声；剩下不到 10 ms 就不估：
+/// 只有 PD 系列（20 ms 同步）估得准。Robot、Scottie 的同步 9 ms，剩 2 ms 估出来的噪声靠不住，SatNOGS 的 Robot 36 扣了反而偏紫（12-09 回归）。
+/// 噪声当作平的（短波 SSB 实测平；按参考带估形状试过，参考带漏进同步、黑电平的信号，估不准，撤了）。
+/// 估得出的行不到 20 行，或者噪声不到一行平均功率的 NC_MIN，当没有噪声（0，不扣）：强信号的图和原来一模一样
+fn noise_level(dm: &Demod, sp: &Spec, times: &[Option<f64>], sc: f64) -> Nc {
+    let off = Nc::default();
+    let Some(s) = sp.segments().into_iter().find(|s| matches!(s.kind, modes::SegKind::Sync)) else { return off };
+    let m = 3.5;
+    if s.len_ms - 2.0 * m < 10.0 { return off; }
+    let rows: Vec<f64> = times.iter().flatten().copied().collect();
+    let rho = (dm.rho, 0.0);
+    let mut v: Vec<f64> = rows.iter()
+        .filter_map(|&t| dm.noise_from_tone(t + sc * (s.start_ms + m) / 1e3, t + sc * (s.start_ms + s.len_ms - m) / 1e3, rho))
+        .collect();
+    if v.len() < 20 { return off; }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let n0 = v[v.len() / 2];
+    let p = rows.iter().map(|&t| dm.power(t, t + sc * sp.line_ms / 1e3)).sum::<f64>() / rows.len().max(1) as f64;
+    let frac = n0 / p.max(1e-30);
+    if std::env::var("SSTV_V2_DEBUG").is_ok() {
+        eprintln!("  噪声：每样本 {:.3e}，占一行平均功率 {:.0}%（{} 行同步估的）{}", n0, 100.0 * frac, v.len(),
+                  if frac < NC_MIN { "，太小不扣" } else { "" });
+    }
+    if frac < NC_MIN { off } else { Nc { n0, re: rho.0, im: rho.1 } }
+}
+
+/// 噪声占一行平均功率不到这么多就不扣（强信号上扣不扣差不到 1–2 个灰度级，和原来保持一样）
+const NC_MIN: f64 = 0.05;
+
 /// 用每一行里已知频率的段（同步 1200 Hz、门廊和分隔音）测频偏，取中位数。
 /// 测不到足够的点就沿用原来的值。
-fn refine_df(dm: &Demod, sp: &Spec, times: &[Option<f64>], sc: f64, df: f64) -> f64 {
+/// 频偏细测找锚点的范围：起点 ±这么多 Hz（6905 kHz 那段真失谐 300 多 Hz，范围要够宽）
+const REFINE_SPAN: f64 = 400.0;
+
+fn refine_df(dm: &Demod, sp: &Spec, times: &[Option<f64>], sc: f64, df: f64, nc: Nc) -> f64 {
     let segs = sp.segments();
-    let mut v = Vec::new();
+    // (实测 − 应有, 是不是同步)
+    let mut v: Vec<(f64, bool)> = Vec::new();
     let rows: Vec<f64> = times.iter().flatten().copied().collect();
-    let stride = (rows.len() / 120).max(1);
+    let stride = (rows.len() / 300).max(1);
     for &t in rows.iter().step_by(stride) {
         for s in &segs {
-            let e = match s.kind { modes::SegKind::Sync => 1200.0, modes::SegKind::Tone(f) => f, _ => continue };
+            let (e, is_sync) = match s.kind { modes::SegKind::Sync => (1200.0, true), modes::SegKind::Tone(f) => (f, false), _ => continue };
             if s.len_ms < 1.0 { continue; }
             let m = (s.len_ms * 0.2).min(1.0);
-            if let Some(f) = dm.freq(t + sc * (s.start_ms + m) / 1e3, t + sc * (s.start_ms + s.len_ms - m) / 1e3) {
-                let d = f - e;
-                if (d - df).abs() < 200.0 { v.push(d); }
+            if let Some(f) = dm.freq_nc(t + sc * (s.start_ms + m) / 1e3, t + sc * (s.start_ms + s.len_ms - m) / 1e3, nc) {
+                v.push((f - e, is_sync));
             }
         }
     }
-    if v.len() < 20 { return df; }
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let r = v[v.len() / 2];
-    if std::env::var("SSTV_V2_DEBUG").is_ok() { eprintln!("  频偏细测：{:.0} → {:.0} Hz（{} 个点）", df, r, v.len()); }
+    // 锚点：同步段（最长、最可靠）测出的值在起点 ±400 Hz 里最集中的地方。2026-12-09：14.230 那张弱 PD 290 起点估成 +221 Hz
+    // （暗像素的 1500 Hz 被当成同步），原来只在起点 ±200 Hz 里取中位数，细测出 +115 Hz 自我确认；频谱上同步音其实在 1195 Hz。
+    // 10 Hz 一格的直方图，左右各两格三角加权平滑。同步段测出的不到 20 个就用起点
+    let sync: Vec<f64> = v.iter().filter(|x| x.1 && (x.0 - df).abs() <= REFINE_SPAN).map(|x| x.0).collect();
+    let anchor = if sync.len() >= 20 {
+        let nb = (2.0 * REFINE_SPAN / 10.0) as usize + 1;
+        let mut hist = vec![0.0f64; nb];
+        for &d in &sync { hist[((d - df + REFINE_SPAN) / 10.0).round() as usize] += 1.0; }
+        let sm: Vec<f64> = (0..nb).map(|i| (-2i64..=2).map(|k| {
+            let j = i as i64 + k;
+            if j < 0 || j >= nb as i64 { 0.0 } else { hist[j as usize] * (3 - k.abs()) as f64 }
+        }).sum()).collect();
+        let peak = df + (0..nb).max_by(|&a, &b| sm[a].partial_cmp(&sm[b]).unwrap()).unwrap() as f64 * 10.0 - REFINE_SPAN;
+        // 只有峰那里比起点附近明显集中（1.5 倍以上），而且是往 0 Hz 那边挪，才换锚点：
+        // 起点附近本来就有一堆同步的，说明起点没错；要修的是暗像素（1500 Hz）把起点往高处带偏，往外跳的不改
+        // （12-09 回归：6905 kHz 那张 Robot 36 从 +203 跳到 +567，更暗）
+        let near = |c: f64| sync.iter().filter(|d| (*d - c).abs() <= 40.0).count();
+        let (np, ns) = (near(peak), near(df));
+        if std::env::var("SSTV_V2_DEBUG").is_ok() { eprintln!("  频偏锚点：峰 {peak:.0} Hz 附近 {np} 个同步，起点 {df:.0} Hz 附近 {ns} 个"); }
+        if np as f64 >= 1.5 * ns as f64 && peak.abs() < df.abs() { peak } else { df }
+    } else { df };
+    // 然后和原来一样：所有已知频率的段，锚点 ±200 Hz 里的取中位数
+    let mut w: Vec<f64> = v.iter().map(|x| x.0).filter(|d| (d - anchor).abs() < 200.0).collect();
+    if w.len() < 20 { return df; }
+    w.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let r = w[w.len() / 2];
+    if std::env::var("SSTV_V2_DEBUG").is_ok() { eprintln!("  频偏细测：{:.0} → 锚点 {:.0} → {:.0} Hz（{} 个点）", df, anchor, r, w.len()); }
     r
 }
